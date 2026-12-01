@@ -3,7 +3,7 @@
 # throwaway test instance). NOT a production artifact — the prod Dockerfile is
 # unchanged and ships no benchmark tooling; this exists only to produce the
 # ghcr.io/eliminyro/memory-system:longmemeval-bench tag.
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
