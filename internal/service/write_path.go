@@ -60,8 +60,49 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txDocs := repository.NewDocumentRepository(tx)
 		txSections := repository.NewSectionRepository(tx)
-		existing, err := txDocs.GetByPath(ctx, repository.ReadTenants(tid), tid, category, subcategory, slug)
-		if err == nil && existing.TenantID == tid {
+		// Locks this tenant's own doc (a readable shared one is never written),
+		// then loads it fresh so ordinals come from the latest section set.
+		lockLoad := func() (*models.Document, error) {
+			id, err := txDocs.LockByPath(ctx, tid, category, subcategory, slug)
+			if err != nil {
+				return nil, fmt.Errorf("lock document: %w", err)
+			}
+			if id == uuid.Nil {
+				return nil, nil
+			}
+			d, err := txDocs.GetByID(ctx, []uuid.UUID{tid}, id)
+			if err != nil {
+				return nil, fmt.Errorf("load locked document: %w", err)
+			}
+			return d, nil
+		}
+		var existing *models.Document
+		// Retries cover a doc archived between a lost insert and the next lock.
+		for attempt := 0; attempt < 3; attempt++ {
+			var err error
+			if existing, err = lockLoad(); err != nil {
+				return err
+			}
+			if existing != nil {
+				break
+			}
+			doc = &models.Document{
+				TenantID: tid, Category: category, Subcategory: subcategory, Slug: slug,
+				Title: slug, DocType: docType, ContentHash: hashContent(content), LastAccessedAt: &now,
+			}
+			inserted, err := txDocs.CreateIfAbsent(ctx, doc)
+			if err != nil {
+				return fmt.Errorf("create document: %w", err)
+			}
+			if inserted {
+				created = true
+				break
+			}
+		}
+		if existing == nil && !created {
+			return fmt.Errorf("put section %s/%s: document kept disappearing during write", category, slug)
+		}
+		if existing != nil {
 			doc = existing
 			existingSections := existing.Sections
 			if recordHistory {
@@ -79,14 +120,6 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 			finalSections, err = writeSections(ctx, txSections, mode, policy.Embed, existingSections, incoming, doc.ID)
 			return err
 		}
-		doc = &models.Document{
-			TenantID: tid, Category: category, Subcategory: subcategory, Slug: slug,
-			Title: slug, DocType: docType, ContentHash: hashContent(content), LastAccessedAt: &now,
-		}
-		if err := txDocs.Create(ctx, doc); err != nil {
-			return fmt.Errorf("create document: %w", err)
-		}
-		created = true
 		incoming[0].DocumentID = doc.ID
 		if policy.Embed {
 			err = txSections.CreateBatch(ctx, incoming)
