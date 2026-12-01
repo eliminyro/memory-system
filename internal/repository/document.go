@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/eliminyro/memory-system/internal/authz"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
@@ -48,6 +49,31 @@ func ReadTenants(tenantID uuid.UUID) []uuid.UUID {
 
 func (r *DocumentRepository) Create(ctx context.Context, doc *models.Document) error {
 	return r.db.WithContext(ctx).Create(doc).Error
+}
+
+// CreateIfAbsent inserts doc unless an active document already holds its path,
+// reporting whether this call inserted it. Never aborts the transaction on a conflict.
+func (r *DocumentRepository) CreateIfAbsent(ctx context.Context, doc *models.Document) (bool, error) {
+	res := r.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(doc)
+	return res.RowsAffected == 1, res.Error
+}
+
+// LockByPath takes a row lock on this tenant's active document at the path until
+// the transaction ends and returns its ID; uuid.Nil when there is none.
+func (r *DocumentRepository) LockByPath(ctx context.Context, tenantID uuid.UUID, category string, subcategory *string, slug string) (uuid.UUID, error) {
+	sub := ""
+	if subcategory != nil {
+		sub = *subcategory
+	}
+	// A struct destination: gorm treats a bare uuid.UUID ([16]byte) as a row list.
+	var row struct{ ID uuid.UUID }
+	res := r.db.WithContext(ctx).Model(&models.Document{}).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("tenant_id = ? AND category = ? AND COALESCE(subcategory, '') = ? AND slug = ? AND archived_at IS NULL",
+			tenantID, category, sub, slug).Select("id").Take(&row)
+	if errors.Is(res.Error, gorm.ErrRecordNotFound) {
+		return uuid.Nil, nil
+	}
+	return row.ID, res.Error
 }
 
 // GetByPath resolves a document by path across the given tenant-id set. `home`
