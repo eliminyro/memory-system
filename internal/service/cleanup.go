@@ -96,16 +96,26 @@ func (s *MemoryService) MergeDocuments(
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txDocs := repository.NewDocumentRepository(tx)
 
-		winner, err := txDocs.GetByID(ctx, repository.ReadTenants(tid), winnerID)
-		if err != nil {
-			return fmt.Errorf("load winner: %w", err)
+		// Verify both docs through the tenant-scoped read before locking anything.
+		for _, id := range []uuid.UUID{winnerID, loserID} {
+			d, err := txDocs.GetByID(ctx, repository.ReadTenants(tid), id)
+			if err != nil {
+				return fmt.Errorf("load document %s: %w", id, err)
+			}
+			if d.TenantID != tid {
+				return fmt.Errorf("%w: cannot merge across tenants", apperr.ErrInvalidInput)
+			}
 		}
-		loser, err := txDocs.GetByID(ctx, repository.ReadTenants(tid), loserID)
-		if err != nil {
-			return fmt.Errorf("load loser: %w", err)
+
+		// Lock both docs so the merge serializes with put_section / update_section,
+		// then re-read: either may have been deleted or archived while waiting.
+		if err := lockDocumentsAscending(ctx, txDocs, winnerID, loserID); err != nil {
+			return err
 		}
-		if winner.TenantID != tid || loser.TenantID != tid {
-			return fmt.Errorf("%w: cannot merge across tenants", apperr.ErrInvalidInput)
+		for _, id := range []uuid.UUID{winnerID, loserID} {
+			if _, err := txDocs.GetByID(ctx, repository.ReadTenants(tid), id); err != nil {
+				return fmt.Errorf("load document %s: %w", id, err)
+			}
 		}
 
 		// Map each section to its owning doc.
@@ -126,14 +136,13 @@ func (s *MemoryService) MergeDocuments(
 			}
 		}
 
-		// Reassign ordinals and move loser-side sections into the winner in a
-		// SINGLE statement: document_id -> winner for every kept section, with the
-		// ordinal set per id via a CASE. K kept sections cost one round-trip, not K.
+		// Move kept sections into the winner and renumber them in ONE statement (CASE
+		// per id); placeholders are cast because untyped THEN values infer as text.
 		var ordinalCase strings.Builder
 		ordinalCase.WriteString("CASE id")
 		caseArgs := make([]any, 0, len(ordered)*2)
 		for i, id := range ordered {
-			ordinalCase.WriteString(" WHEN ? THEN ?")
+			ordinalCase.WriteString(" WHEN ?::uuid THEN ?::bigint")
 			caseArgs = append(caseArgs, id, i)
 		}
 		ordinalCase.WriteString(" END")
@@ -152,9 +161,7 @@ func (s *MemoryService) MergeDocuments(
 			return fmt.Errorf("delete dropped sections: %w", err)
 		}
 
-		// Delete the loser document. Its kept sections were reassigned to the winner
-		// above and its dropped sections removed just now, so nothing references it —
-		// the previous trailing DeleteByDocumentID(loserID) matched zero rows.
+		// Delete the loser document; its sections were reassigned or deleted above.
 		if err := txDocs.Delete(ctx, tid, loserID); err != nil {
 			return fmt.Errorf("delete loser doc: %w", err)
 		}

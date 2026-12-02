@@ -1553,7 +1553,15 @@ func (s *MemoryService) autoChainPrevious(ctx context.Context, tid uuid.UUID, do
 		EdgeType:         chain.EdgeType,
 		ActorSubject:     subj,
 	}
-	if _, _, err := s.edges.Create(ctx, edge); err != nil {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// The insert's FK checks lock both documents; take them in the merge's order.
+		if lerr := lockDocumentsAscending(ctx, repository.NewDocumentRepository(tx), doc.ID, prior.ID); lerr != nil {
+			return lerr
+		}
+		_, _, cerr := repository.NewEdgeRepository(tx).Create(ctx, edge)
+		return cerr
+	})
+	if err != nil {
 		slog.Default().Warn("auto-chain link failed", "source", doc.ID, "target", prior.ID, "error", err)
 		return fmt.Sprintf("auto-chain link to %s failed: %v", prior.Path(), err)
 	}
@@ -1766,16 +1774,27 @@ func (s *MemoryService) UpdateDocumentTitle(ctx context.Context, docID uuid.UUID
 		return nil, fmt.Errorf("%w: cannot update common pool document", apperr.ErrInvalidInput)
 	}
 
-	// Snapshot the prior title BEFORE overwriting; short-circuits when off.
 	recordHistory := s.historyEnabledFor(ctx, doc.TenantID)
 	var beforeSnap *string
-	if recordHistory {
-		beforeSnap = marshalBefore(updateTitleBefore{Title: doc.Title})
-	}
 
 	// Title only: saving the struct would write back every column and revert
-	// whatever a concurrent writer changed.
-	if err := s.docs.UpdateTitle(ctx, doc.TenantID, doc.ID, title); err != nil {
+	// whatever a concurrent writer changed. The doc lock serializes it with other writers.
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		txDocs := repository.NewDocumentRepository(tx)
+		if _, err := txDocs.LockByID(ctx, doc.ID); err != nil {
+			return fmt.Errorf("lock document: %w", err)
+		}
+		// A document deleted or archived while waiting for the lock is not found.
+		locked, err := txDocs.GetByID(ctx, repository.ReadTenants(doc.TenantID), doc.ID)
+		if err != nil {
+			return err
+		}
+		if recordHistory {
+			beforeSnap = marshalBefore(updateTitleBefore{Title: locked.Title})
+		}
+		return txDocs.UpdateTitle(ctx, doc.TenantID, doc.ID, title)
+	})
+	if err != nil {
 		return nil, fmt.Errorf("update title: %w", err)
 	}
 	doc.Title = title
@@ -1817,6 +1836,15 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 		// needs manager+ on its OWNING tenant — never a mere member/editor.
 		if doc.TenantID != tid && !s.CanManageTenant(ctx, doc.TenantID) {
 			return fmt.Errorf("%w: manager grant required to delete document", apperr.ErrInvalidInput)
+		}
+
+		// Lock, then re-read so the snapshot and the delete see the same sections.
+		if _, err := txDocs.LockByID(ctx, doc.ID); err != nil {
+			return fmt.Errorf("lock document: %w", err)
+		}
+		doc, err = txDocs.GetByID(ctx, repository.ReadTenants(doc.TenantID), doc.ID)
+		if err != nil {
+			return err
 		}
 
 		// Snapshot the whole doc (preloaded sections) BEFORE the rows are gone.
@@ -1877,16 +1905,25 @@ func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, ov
 		return fmt.Errorf("%w: manager grant required to delete document %s", apperr.ErrInvalidInput, id)
 	}
 
-	// Snapshot BEFORE the tx (doc + sections still preloaded); short-circuits when off.
 	recordHistory := s.historyEnabledFor(ctx, doc.TenantID)
-	var beforeSnap *string
-	if recordHistory {
-		beforeSnap = docBeforeSnapshot(doc)
-	}
 
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txDocs := repository.NewDocumentRepository(tx)
 		txSections := repository.NewSectionRepository(tx)
+
+		// A document deleted or archived while waiting for the lock is not found.
+		if _, err := txDocs.LockByID(ctx, doc.ID); err != nil {
+			return fmt.Errorf("lock document: %w", err)
+		}
+		// Re-read under the lock so the snapshot matches the sections deleted below.
+		locked, err := txDocs.GetByID(ctx, repository.ReadTenants(doc.TenantID), doc.ID)
+		if err != nil {
+			return err
+		}
+		var beforeSnap *string
+		if recordHistory {
+			beforeSnap = docBeforeSnapshot(locked)
+		}
 
 		if err := txSections.DeleteByDocumentID(ctx, doc.ID); err != nil {
 			return fmt.Errorf("delete sections: %w", err)
@@ -3672,26 +3709,22 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 	}
 
 	var result EdgeResult
-	if edgeType != models.EdgeSupersedes {
-		created, _, cerr := s.edges.Create(ctx, edge)
-		if cerr != nil {
-			return nil, cerr
-		}
-		result.Edge = created
-		return &result, nil
-	}
-	// supersedes: insert + target archive in ONE tx so a committed edge always
-	// implies a committed archive. A conflict (edge already exists) skips the
-	// archive; ArchiveByID's IS NULL guard no-ops an already-archived target.
+	// Every edge type locks both documents and inserts in one tx. Supersedes also
+	// archives and purges the target there, so a committed edge implies a committed
+	// archive. An existing edge skips the archive; ArchiveByID no-ops an archived target.
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txEdges := repository.NewEdgeRepository(tx)
 		txDocs := repository.NewDocumentRepository(tx)
+		// The insert's FK checks lock both documents; take them in the merge's order.
+		if lerr := lockDocumentsAscending(ctx, txDocs, sourceID, targetID); lerr != nil {
+			return lerr
+		}
 		created, wasNew, cerr := txEdges.Create(ctx, edge)
 		if cerr != nil {
 			return cerr
 		}
 		result.Edge = created
-		if wasNew {
+		if wasNew && edgeType == models.EdgeSupersedes {
 			n, aerr := txDocs.ArchiveByID(ctx, targetID, models.ArchiveReasonSuperseded)
 			if aerr != nil {
 				return aerr
