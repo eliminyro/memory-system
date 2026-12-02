@@ -1418,10 +1418,14 @@ func (s *MemoryService) StoreDocumentScoped(
 		txDocs := repository.NewDocumentRepository(tx)
 		txSections := repository.NewSectionRepository(tx)
 
-		// 6. Resolve target (single-tenant + common pool; the tid guard rejects a
-		// common-pool hit).
-		existing, err := txDocs.GetByPath(ctx, repository.ReadTenants(tid), tid, category, subcategory, slug)
-		if err == nil && existing.TenantID == tid {
+		// 6. Lock this tenant's doc and load it fresh, or create it (a common-pool
+		// hit is never written).
+		existing, wasCreated, err := lockOrCreateDocument(ctx, txDocs, doc)
+		if err != nil {
+			return err
+		}
+		created = wasCreated
+		if existing != nil {
 			if recordHistory {
 				overwriteBefore = docBeforeSnapshot(existing)
 			}
@@ -1456,10 +1460,6 @@ func (s *MemoryService) StoreDocumentScoped(
 				return err
 			}
 		} else {
-			if err := txDocs.Create(ctx, doc); err != nil {
-				return fmt.Errorf("create document: %w", err)
-			}
-			created = true
 			for i := range sectionModels {
 				sectionModels[i].DocumentID = doc.ID
 			}
@@ -1612,9 +1612,6 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 	}
 	recordHistory := s.historyEnabledFor(ctx, ownerTID)
 	var beforeSnap *string
-	if recordHistory {
-		beforeSnap = marshalBefore(updateSectionBefore{Content: section.Content, Heading: section.Heading})
-	}
 
 	// embed=false doc_types (prompts) must keep NULL embeddings, or an edit re-embeds
 	// them and they leak into search / get_related across granted tenants.
@@ -1623,45 +1620,75 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 		embed = s.policyFor(section.Document.DocType).Embed
 	}
 
-	// Real content change (not a no-op) drives depends_on propagation below.
-	contentChanged := content != nil && *content != section.Content
+	// Embed before taking the document lock so the network call never holds it.
+	var newEmbedding pgvector.Vector
 	if content != nil {
 		if embed {
-			embedding, err := s.embedder.Embed(ctx, *content)
+			newEmbedding, err = s.embedder.Embed(ctx, *content)
 			if err != nil {
 				return nil, fmt.Errorf("embed section: %w", err)
 			}
-			section.Embedding = embedding
-		} else {
-			section.Embedding = pgvector.Vector{}
-		}
-		section.Content = *content
-	}
-
-	if heading != nil {
-		trimmed := strings.TrimSpace(*heading)
-		if trimmed == "" {
-			section.Heading = nil
-		} else {
-			section.Heading = &trimmed
 		}
 	}
 
-	// verify_hints provided replaces the section's hints; omitted keeps them.
-	if len(verifyHints) > 0 {
-		section.VerifyHints = verifyHints
-	}
+	// The doc row lock serializes this edit against put_section / store_memory on
+	// the same document; the section is re-read under it so no concurrent write is lost.
+	contentChanged := false
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		txSections := repository.NewSectionRepository(tx)
+		lockedID, err := repository.NewDocumentRepository(tx).LockByID(ctx, section.DocumentID)
+		if err != nil {
+			return fmt.Errorf("lock document: %w", err)
+		}
+		fresh, err := txSections.GetByID(ctx, tid, sectionID)
+		if err != nil {
+			return fmt.Errorf("get section: %w", err)
+		}
+		// The section may have moved or its document vanished while waiting for the lock.
+		if fresh.DocumentID != lockedID {
+			return fmt.Errorf("%w: section %s", apperr.ErrNotFound, sectionID)
+		}
+		section = fresh
 
-	// embed=false: leave the stored embedding NULL — a full Save would write the
-	// zero-value vector as an invalid '[]'.
-	var updateErr error
-	if embed {
-		updateErr = s.sections.Update(ctx, section)
-	} else {
-		updateErr = s.sections.UpdateOmitEmbedding(ctx, section)
-	}
-	if updateErr != nil {
-		return nil, fmt.Errorf("update section: %w", updateErr)
+		if recordHistory {
+			beforeSnap = marshalBefore(updateSectionBefore{Content: section.Content, Heading: section.Heading})
+		}
+		// Real content change (not a no-op) drives depends_on propagation below.
+		contentChanged = content != nil && *content != section.Content
+		if content != nil {
+			section.Embedding = newEmbedding
+			section.Content = *content
+		}
+
+		if heading != nil {
+			trimmed := strings.TrimSpace(*heading)
+			if trimmed == "" {
+				section.Heading = nil
+			} else {
+				section.Heading = &trimmed
+			}
+		}
+
+		// verify_hints provided replaces the section's hints; omitted keeps them.
+		if len(verifyHints) > 0 {
+			section.VerifyHints = verifyHints
+		}
+
+		// embed=false: leave the stored embedding NULL — a full Save would write the
+		// zero-value vector as an invalid '[]'.
+		var updateErr error
+		if embed {
+			updateErr = txSections.Update(ctx, section)
+		} else {
+			updateErr = txSections.UpdateOmitEmbedding(ctx, section)
+		}
+		if updateErr != nil {
+			return fmt.Errorf("update section: %w", updateErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if recordHistory {
@@ -1928,9 +1955,7 @@ func (s *MemoryService) DeleteSection(ctx context.Context, sectionID uuid.UUID, 
 		// Lock the parent doc row so concurrent section deletes on the same doc
 		// serialize — otherwise both could see remaining==1 and skip the empty-doc
 		// delete, orphaning a contentless document. No row (doc already gone) is fine.
-		var locked int
-		if err := tx.Raw("SELECT 1 FROM documents WHERE id = ? FOR UPDATE", section.DocumentID).
-			Scan(&locked).Error; err != nil {
+		if _, err := txDocs.LockByID(ctx, section.DocumentID); err != nil {
 			return fmt.Errorf("lock document: %w", err)
 		}
 

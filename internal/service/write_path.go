@@ -60,48 +60,15 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txDocs := repository.NewDocumentRepository(tx)
 		txSections := repository.NewSectionRepository(tx)
-		// Locks this tenant's own doc (a readable shared one is never written),
-		// then loads it fresh so ordinals come from the latest section set.
-		lockLoad := func() (*models.Document, error) {
-			id, err := txDocs.LockByPath(ctx, tid, category, subcategory, slug)
-			if err != nil {
-				return nil, fmt.Errorf("lock document: %w", err)
-			}
-			if id == uuid.Nil {
-				return nil, nil
-			}
-			d, err := txDocs.GetByID(ctx, []uuid.UUID{tid}, id)
-			if err != nil {
-				return nil, fmt.Errorf("load locked document: %w", err)
-			}
-			return d, nil
+		doc = &models.Document{
+			TenantID: tid, Category: category, Subcategory: subcategory, Slug: slug,
+			Title: slug, DocType: docType, ContentHash: hashContent(content), LastAccessedAt: &now,
 		}
-		var existing *models.Document
-		// Retries cover a doc archived between a lost insert and the next lock.
-		for attempt := 0; attempt < 3; attempt++ {
-			var err error
-			if existing, err = lockLoad(); err != nil {
-				return err
-			}
-			if existing != nil {
-				break
-			}
-			doc = &models.Document{
-				TenantID: tid, Category: category, Subcategory: subcategory, Slug: slug,
-				Title: slug, DocType: docType, ContentHash: hashContent(content), LastAccessedAt: &now,
-			}
-			inserted, err := txDocs.CreateIfAbsent(ctx, doc)
-			if err != nil {
-				return fmt.Errorf("create document: %w", err)
-			}
-			if inserted {
-				created = true
-				break
-			}
+		existing, wasCreated, err := lockOrCreateDocument(ctx, txDocs, doc)
+		if err != nil {
+			return err
 		}
-		if existing == nil && !created {
-			return fmt.Errorf("put section %s/%s: document kept disappearing during write", category, slug)
-		}
+		created = wasCreated
 		if existing != nil {
 			doc = existing
 			existingSections := existing.Sections
@@ -158,6 +125,34 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 		}
 	}
 	return &StoreResult{Status: "ok", Document: doc, Path: doc.Path(), Sections: len(doc.Sections), Warnings: warnings}, nil
+}
+
+// lockOrCreateDocument locks this tenant's own active doc at doc's path (a readable
+// shared one is never written) and loads it fresh, so ordinals come from the latest
+// section set. When none exists it inserts doc instead; created reports that.
+func lockOrCreateDocument(ctx context.Context, txDocs *repository.DocumentRepository, doc *models.Document) (existing *models.Document, created bool, err error) {
+	// Retries cover a doc archived between a lost insert and the next lock.
+	for attempt := 0; attempt < 3; attempt++ {
+		id, err := txDocs.LockByPath(ctx, doc.TenantID, doc.Category, doc.Subcategory, doc.Slug)
+		if err != nil {
+			return nil, false, fmt.Errorf("lock document: %w", err)
+		}
+		if id != uuid.Nil {
+			d, err := txDocs.GetByID(ctx, []uuid.UUID{doc.TenantID}, id)
+			if err != nil {
+				return nil, false, fmt.Errorf("load locked document: %w", err)
+			}
+			return d, false, nil
+		}
+		inserted, err := txDocs.CreateIfAbsent(ctx, doc)
+		if err != nil {
+			return nil, false, fmt.Errorf("create document: %w", err)
+		}
+		if inserted {
+			return nil, true, nil
+		}
+	}
+	return nil, false, fmt.Errorf("write %s/%s: document kept disappearing during write", doc.Category, doc.Slug)
 }
 
 // ListDocTypePolicies returns the raw rows plus the resolved effective set for the
