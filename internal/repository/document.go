@@ -76,6 +76,18 @@ func (r *DocumentRepository) LockByPath(ctx context.Context, tenantID uuid.UUID,
 	return row.ID, res.Error
 }
 
+// LockByID takes a row lock on the document until the transaction ends and
+// returns its ID; uuid.Nil when there is none.
+func (r *DocumentRepository) LockByID(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	var row struct{ ID uuid.UUID }
+	res := r.db.WithContext(ctx).Model(&models.Document{}).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ?", id).Select("id").Take(&row)
+	if errors.Is(res.Error, gorm.ErrRecordNotFound) {
+		return uuid.Nil, nil
+	}
+	return row.ID, res.Error
+}
+
 // GetByPath resolves a document by path across the given tenant-id set. `home`
 // is the requesting tenant used only for ordering: a doc owned by `home` is
 // preferred over one in the common pool or another readable tenant when the
