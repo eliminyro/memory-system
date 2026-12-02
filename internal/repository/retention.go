@@ -76,6 +76,13 @@ const candidateSQL = `
 	ORDER BY d.created_at ASC
 `
 
+// stillCandidateSQL repeats candidateSQL's predicate for one locked document.
+const stillCandidateSQL = `
+	SELECT count(*) FROM documents d
+	WHERE d.id = ? AND d.tenant_id = ? AND d.archived_at IS NULL AND d.pinned = false
+	  AND d.created_at < NOW() - make_interval(days => ?)
+`
+
 // Candidates returns the tenant's eviction candidates per the created_at predicate.
 // cutoffs maps a doc_type to its expiration_age_days (see BuildRetentionCutoffs);
 // a doc_type absent from the map is skipped, so expiration=0 types are never touched.
@@ -117,8 +124,12 @@ func (r *RetentionRepository) DeleteExpiredCold(ctx context.Context, tenantID uu
 	}
 	deleted := make([]RetentionDeletion, 0, len(candidates))
 	for _, c := range candidates {
-		if err := r.evict(ctx, tenantID, c); err != nil {
+		evicted, err := r.evict(ctx, tenantID, c, cutoffs[c.DocType])
+		if err != nil {
 			return deleted, fmt.Errorf("retention evict %s: %w", c.Path, err)
+		}
+		if !evicted {
+			continue
 		}
 		deleted = append(deleted, RetentionDeletion(c))
 	}
@@ -127,9 +138,23 @@ func (r *RetentionRepository) DeleteExpiredCold(ctx context.Context, tenantID uu
 
 // evict purges one document and records its deletion in a single transaction,
 // reusing the delete-document cascade (sections repo purges embeddings + FTS,
-// the documents delete cascades edges via the FK).
-func (r *RetentionRepository) evict(ctx context.Context, tenantID uuid.UUID, c RetentionCandidate) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+// the documents delete cascades edges via the FK). It returns false when the
+// document no longer qualified.
+func (r *RetentionRepository) evict(ctx context.Context, tenantID uuid.UUID, c RetentionCandidate, days int) (bool, error) {
+	evicted := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock first, like every section writer, then re-check candidacy: the doc may
+		// be gone, pinned, archived or touched since selection.
+		if _, err := NewDocumentRepository(tx).LockByID(ctx, c.ID); err != nil {
+			return fmt.Errorf("lock document: %w", err)
+		}
+		var still int64
+		if err := tx.WithContext(ctx).Raw(stillCandidateSQL, c.ID, tenantID, days).Scan(&still).Error; err != nil {
+			return fmt.Errorf("recheck candidate: %w", err)
+		}
+		if still == 0 {
+			return nil
+		}
 		if err := NewSectionRepository(tx).DeleteByDocumentID(ctx, c.ID); err != nil {
 			return fmt.Errorf("delete sections: %w", err)
 		}
@@ -145,8 +170,10 @@ func (r *RetentionRepository) evict(ctx context.Context, tenantID uuid.UUID, c R
 		if err := tx.WithContext(ctx).Create(event).Error; err != nil {
 			return fmt.Errorf("record deletion event: %w", err)
 		}
+		evicted = true
 		return nil
 	})
+	return evicted, err
 }
 
 // ArchiveResult records one archived document; returned so a later phase can count

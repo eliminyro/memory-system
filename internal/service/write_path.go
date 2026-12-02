@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -448,4 +450,22 @@ func writeSections(ctx context.Context, txSections *repository.SectionRepository
 		}
 	}
 	return append(final, inserts...), nil
+}
+
+// lockDocumentsAscending row-locks the documents in ascending id order so writers
+// that lock several documents cannot deadlock. Missing rows are skipped; callers
+// re-read the documents under the lock.
+func lockDocumentsAscending(ctx context.Context, docs *repository.DocumentRepository, ids ...uuid.UUID) error {
+	for _, id := range sortedDocumentIDs(ids) {
+		if _, err := docs.LockByID(ctx, id); err != nil {
+			return fmt.Errorf("lock document %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func sortedDocumentIDs(ids []uuid.UUID) []uuid.UUID {
+	sorted := append([]uuid.UUID(nil), ids...)
+	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i][:], sorted[j][:]) < 0 })
+	return sorted
 }
