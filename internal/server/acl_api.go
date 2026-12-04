@@ -25,6 +25,7 @@ type aclService interface {
 	RevokeDocumentAccess(ctx context.Context, docID uuid.UUID, email, relation string) error
 	ListDocumentGrants(ctx context.Context, docID uuid.UUID) ([]service.Grant, error)
 	ListIncomingDocumentGrants(ctx context.Context) ([]service.IncomingDocumentGrant, error)
+	ListOutgoingDocumentShares(ctx context.Context) ([]service.DocumentShare, error)
 }
 
 // aclAPIHandler backs /api/acl/*, mounted on the main /api mux behind bearer +
@@ -46,6 +47,7 @@ func (h *aclAPIHandler) mux() *http.ServeMux {
 	m.HandleFunc("POST /documents/{id}/grants", h.grantDocumentAccess)
 	m.HandleFunc("DELETE /documents/{id}/grants", h.revokeDocumentAccess)
 	m.HandleFunc("GET /shared-with-me", h.listSharedWithMe)
+	m.HandleFunc("GET /document-shares", h.listDocumentShares)
 	return m
 }
 
@@ -187,4 +189,16 @@ func (h *aclAPIHandler) listSharedWithMe(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, jsonList(grants))
+}
+
+// listDocumentShares lists the per-document grants on documents in tenants the
+// caller manages. The service scopes by tenant management, so any authenticated
+// user may call it and sees only their own documents' shares.
+func (h *aclAPIHandler) listDocumentShares(w http.ResponseWriter, r *http.Request) {
+	shares, err := h.memory.ListOutgoingDocumentShares(r.Context())
+	if err != nil {
+		writeACLErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, jsonList(shares))
 }

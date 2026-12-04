@@ -354,20 +354,16 @@ function copyCodeBtn() {
   return btn;
 }
 
-// wireDestructiveAction wires an in-place confirm → DELETE → reload flow on `btn`
-// with no browser popup: the first click swaps `btn` for an inline [action][Cancel]
-// pair (armInlineConfirm); confirming runs `request` ({path, opts} for apiFetch)
-// then awaits onDone(); Cancel/Escape/click-outside reverts. On failure it restores
-// `btn` and alerts `errorPrefix`. (R15)
+// wireDestructiveAction swaps `btn` for an inline confirm pair on click (armInlineConfirm),
+// then runs `request` ({path, opts} for apiFetch, or an array run in order) and awaits onDone().
+// On failure it restores `btn` and alerts `errorPrefix`. (R15)
 function wireDestructiveAction(btn, { confirm: msg, request, onDone, errorPrefix = "Action failed" }) {
   btn.addEventListener("click", () => armInlineConfirm(btn, { msg, request, onDone, errorPrefix }));
 }
 
-// armInlineConfirm replaces a destructive button with an in-place [action][Cancel]
-// pair — the confirmation lives in the same row, not a popup. Cancel, Escape, or a
-// click outside reverts it; the armed action fires the request. Rows whose actions
-// are hover-revealed get a `confirming` class so the pair stays put when the mouse
-// leaves.
+// armInlineConfirm replaces a destructive button with an in-row [action][Cancel] pair.
+// Cancel, Escape or a click outside reverts it; rows with hover-revealed actions get
+// a `confirming` class so the pair stays put.
 function armInlineConfirm(btn, { msg, request, onDone, errorPrefix = "Action failed" }) {
   const holder = btn.closest(".member-row, .key-row, .grant-row");
   const confirmBtn = el("button", { className: "btn btn--danger confirm-arm", type: "button", textContent: btn.textContent, title: msg || "" });
@@ -406,13 +402,18 @@ function armInlineConfirm(btn, { msg, request, onDone, errorPrefix = "Action fai
     confirmBtn.disabled = true;
     cancelBtn.disabled = true;
     confirmBtn.textContent = "…";
+    let succeeded = 0;
     try {
-      await apiFetch(request.path, request.opts);
+      for (const r of [].concat(request)) { await apiFetch(r.path, r.opts); succeeded++; }
       await onDone();
     } catch (err) {
       settled = false;
       if (cluster.isConnected) cluster.replaceWith(btn);
       alert(errorPrefix + ": " + err.message);
+      // A partial multi-request failure changed server state; refresh so the row isn't stale.
+      if (succeeded > 0 && succeeded < [].concat(request).length) {
+        try { await onDone(); } catch (_) { /* refresh is best-effort */ }
+      }
     }
   });
 }
@@ -936,10 +937,17 @@ function tenantTag(id, name, shared) {
   return tag;
 }
 
-// docHeader builds the collapsible header card: title + one meta line when closed;
-// path, age, share note, links and Delete when open. Only the chevron toggles.
+// shareCount is the number of people the caller has shared a document with (0 for none).
+function shareCount(docId) {
+  const o = outgoingById.get(docId);
+  return o ? o.grants.length : 0;
+}
+
+// docHeader builds the borderless header: title + one status line, with a chevron
+// (the only toggle) that opens a labelled details panel. Collapsed by default.
 function docHeader(doc, share, readOnly) {
-  const card = el("div", { className: "doc-head card" });
+  const head = el("div", { className: "doc-head" });
+  const grants = share ? [] : (outgoingById.get(doc.id) || { grants: [] }).grants;
 
   const titleEl = el("h1", { className: "doc-title" + (readOnly ? "" : " editable"), textContent: doc.title || doc.slug || "" });
   if (!readOnly) {
@@ -958,6 +966,7 @@ function docHeader(doc, share, readOnly) {
   if (doc.tenant_id) meta.append(tenantTag(doc.tenant_id, doc.tenant_name, !!share));
   if (doc.doc_type) meta.append(el("span", { className: "pill", textContent: doc.doc_type }));
   if (share) meta.append(el("span", { className: "pill pill--guest", textContent: "shared · " + share.relation }));
+  else if (grants.length) meta.append(el("span", { className: "pill pill--guest", textContent: "shared with " + grants.length }));
   if (doc.expires_in_days != null) {
     meta.append(el("span", { className: "pill pill--warn", textContent: `expires in ${doc.expires_in_days} day${doc.expires_in_days === 1 ? "" : "s"}` }));
   }
@@ -965,64 +974,53 @@ function docHeader(doc, share, readOnly) {
   const chev = el("button", { className: "doc-chev", type: "button", title: "Show details" }, icon(ICON_CHEV));
   chev.setAttribute("aria-expanded", "false");
   chev.setAttribute("aria-label", "Show details");
-  const row = el("div", { className: "doc-head-row" }, el("div", { className: "doc-head-main" }, titleEl, meta), chev);
+  head.append(el("div", { className: "doc-head-row" }, el("div", { className: "doc-head-main" }, titleEl, meta), chev));
 
-  const body = el("div", { className: "doc-head-body" });
-  body.hidden = true;
+  const details = el("div", { className: "doc-details" });
+  details.hidden = true;
+  const row = (label, ...kids) => details.append(el("span", { className: "eyebrow", textContent: label }), el("div", { className: "doc-detail-val" }, ...kids));
 
-  const path = el("div", { className: "mem-path" });
   const prefix = [doc.category, doc.subcategory].filter(Boolean).join("/");
-  if (prefix) path.append(document.createTextNode(prefix + " · "));
-  path.append(el("b", { textContent: doc.slug || "" }));
-  const info = el("div", { className: "doc-head-info" }, path);
-  if (doc.updated_at) info.append(el("span", { className: "muted mono", textContent: "edited " + relAge(doc.updated_at) + " ago" }));
-  body.append(info);
-
+  row("path", el("span", { className: "mem-path" }, document.createTextNode(prefix ? prefix + " · " : ""), el("b", { textContent: doc.slug || "" })));
+  if (doc.updated_at) row("edited", el("span", { className: "mono", textContent: relAge(doc.updated_at) + " ago" }));
   if (share) {
-    const note = share.relation === "editor" ? "you can edit it · only the owner can delete it" : "only the owner can edit or delete it";
-    body.append(el("div", { className: "muted mono", textContent: `shared with you by ${doc.tenant_name || doc.tenant_id} · ${note}` }));
+    row("shared with", el("span", { className: "mono shared-note", textContent: `shared by ${doc.tenant_name || doc.tenant_id} · ${share.relation}` }));
+  } else if (grants.length) {
+    row("shared with", ...grants.map((g) => el("div", { className: "mono shared-note", textContent: `${g.email} · ${g.relation}` })));
   }
-
   // Typed edges (edges-on-read), display-only: an edge carries path/title but no id.
   if (Array.isArray(doc.edges) && doc.edges.length) {
-    const links = el("div", { className: "doc-links" });
-    links.append(el("div", { className: "sec-head-row" },
-      el("span", { className: "eyebrow", textContent: "links · " + doc.edges.length })));
-    for (const e of doc.edges) {
-      const lrow = el("div", { className: "grant-row" });
-      lrow.append(el("span", { className: "pill", textContent: edgeLabel(e) }));
-      const subj = el("span", { className: "subj" }, el("b", { textContent: e.path || "" }));
-      if (e.title) subj.append(document.createTextNode(" — " + e.title));
-      lrow.append(subj);
+    row("links", ...doc.edges.map((e) => {
+      const lrow = el("div", { className: "doc-link-row" }, el("span", { className: "pill", textContent: edgeLabel(e) }), el("b", { className: "mono", textContent: e.path || "" }));
+      if (e.title) lrow.append(el("span", { className: "muted", textContent: e.title }));
       if (e.archived) lrow.append(el("span", { className: "pill pill--danger", textContent: "archived" }));
-      links.append(lrow);
-    }
-    body.append(links);
+      return lrow;
+    }));
   }
+  head.append(details);
 
-  if (!share) {
-    const delBtn = el("button", { textContent: "Delete", className: "btn btn--danger", type: "button", title: "Delete document" });
-    wireDestructiveAction(delBtn, {
-      confirm: "Delete this document?",
-      request: { path: "/documents/" + doc.id, opts: { method: "DELETE" } },
-      onDone: renderBrowse,
-      errorPrefix: "Delete failed",
-    });
-    body.append(el("div", { className: "doc-head-actions" }, delBtn));
-  }
-
-  const toggle = () => {
-    const open = body.hidden;
-    body.hidden = !open;
-    card.classList.toggle("open", open);
+  chev.addEventListener("click", () => {
+    const open = details.hidden;
+    details.hidden = !open;
+    head.classList.toggle("open", open);
     chev.setAttribute("aria-expanded", String(open));
     const label = open ? "Hide details" : "Show details";
     chev.title = label;
     chev.setAttribute("aria-label", label);
-  };
-  chev.addEventListener("click", toggle);
-  card.append(row, body);
-  return card;
+  });
+  return head;
+}
+
+// docDeleteButton is the Delete for tenant managers, placed at the end of the tabs row.
+function docDeleteButton(doc) {
+  const delBtn = el("button", { textContent: "Delete", className: "btn btn--danger", type: "button", title: "Delete document" });
+  wireDestructiveAction(delBtn, {
+    confirm: "Delete this document?",
+    request: { path: "/documents/" + doc.id, opts: { method: "DELETE" } },
+    onDone: renderBrowse,
+    errorPrefix: "Delete failed",
+  });
+  return delBtn;
 }
 
 async function showDocument(id) {
@@ -1105,7 +1103,10 @@ async function showDocument(id) {
   const chgBtn = el("button", { type: "button" }, document.createTextNode("Changes"), chgCount);
   let historyLoaded = false;
   const rocker = el("div", { className: "segmented" }, docBtn, chgBtn);
-  view.append(rocker, docPanel, changesPanel);
+  const tabsRow = el("div", { className: "doc-tabs" }, rocker);
+  const canManage = writableTenants.some((w) => w.tenant.id === doc.tenant_id);
+  if (!share && canManage) tabsRow.append(docDeleteButton(doc));
+  view.append(tabsRow, docPanel, changesPanel);
   initRockers(view, (btn) => {
     const onChanges = btn === chgBtn;
     docPanel.hidden = onChanges;
@@ -1134,6 +1135,7 @@ function renderSearchResults(results) {
     const share = sharedById.get(r.document_id);
     list.append(memCard({
       shared: share && share.relation,
+      sharedWith: shareCount(r.document_id),
       pathPrefix: [r.category, r.subcategory].filter(Boolean).join("/"),
       pathBold: r.slug,
       title: r.doc_title,
@@ -1253,6 +1255,7 @@ async function renderCategoryDocs(category, subcategory, tenantId) {
       const share = sharedById.get(doc.id);
       list.append(memCard({
         shared: share && share.relation,
+        sharedWith: shareCount(doc.id),
         pathPrefix: [doc.category || category, doc.subcategory || subcategory].filter(Boolean).join("/"),
         pathBold: doc.slug,
         title: doc.title || doc.slug,
@@ -1353,12 +1356,29 @@ let memFilter = null;
 
 // sharedDocs caches GET /acl/shared-with-me: documents the caller reaches only
 // through a per-document grant. sharedById indexes them by document id.
+// outgoingById caches GET /acl/document-shares: the caller's own documents that
+// carry per-document grants, keyed by document id.
 let sharedDocs = [];
+let outgoingShares = [];
 const sharedById = new Map();
-async function loadShared() {
-  try { sharedDocs = (await apiFetch("/acl/shared-with-me")) || []; } catch { sharedDocs = []; }
+const outgoingById = new Map();
+let sharedInflight = null;
+// loadShared refetches both lists; concurrent callers share one in-flight request.
+function loadShared() {
+  sharedInflight ||= fetchShared().finally(() => { sharedInflight = null; });
+  return sharedInflight;
+}
+async function fetchShared() {
+  const [inc, out] = await Promise.all([
+    apiFetch("/acl/shared-with-me").catch(() => []),
+    apiFetch("/acl/document-shares").catch(() => []),
+  ]);
+  sharedDocs = inc || [];
+  outgoingShares = out || [];
   sharedById.clear();
+  outgoingById.clear();
   for (const d of sharedDocs) sharedById.set(d.document_id, d);
+  for (const d of outgoingShares) outgoingById.set(d.document_id, d);
 }
 
 // memScope narrows the Memories list: all | mine | shared.
@@ -1409,6 +1429,7 @@ function memCard(opts) {
     meta.append(tag);
   }
   if (opts.shared) meta.append(el("span", { className: "pill pill--guest", textContent: "shared with you · " + opts.shared }));
+  else if (opts.sharedWith) meta.append(el("span", { className: "pill pill--guest", textContent: "shared with " + opts.sharedWith }));
   meta.append(el("span", { className: "spacer" }));
   // A dormant (archived-fallback) hit gets its own neutral pill before the status.
   if (opts.dormant) meta.append(el("span", { className: "pill", textContent: "dormant" }));
@@ -2396,7 +2417,8 @@ async function renderTenantPanel(id) {
     if (keys) panel.append(keysSection(t, keys, () => renderTenantPanel(id)));
     // Incoming grants belong to the signed-in user: only their own tenant shows them.
     if (storableTenants.some((x) => x.tenant.id === t.id && x.relation === "owner")) {
-      panel.append(await incomingAccessSection(t));
+      // Started together so both share one in-flight loadShared fetch.
+      panel.append(...(await Promise.all([incomingAccessSection(t), outgoingAccessSection(t)])));
     }
     panel.append(importSection(id));
   } else {
@@ -2913,12 +2935,14 @@ function grantRow(docID, doc, g, onRevoked) {
   if (prefix) chain.append(document.createTextNode(prefix + " · "));
   chain.append(el("b", { textContent: doc.slug || "" }), document.createTextNode(" · "), el("span", { className: "gacc", textContent: g.relation === "editor" ? "rw" : "r" }));
   const revoke = el("button", { className: "btn btn--danger", type: "button", textContent: "Revoke" });
+  // A folded row (viewer+editor) holds several relations: Revoke removes them all.
+  const relations = g.relations && g.relations.length ? g.relations : [g.relation];
   wireDestructiveAction(revoke, {
-    confirm: `Revoke ${g.relation} for ${g.email}?`,
-    request: {
+    confirm: `Revoke access for ${g.email}?`,
+    request: relations.map((relation) => ({
       path: `/acl/documents/${docID}/grants`,
-      opts: { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: g.email, relation: g.relation }) },
-    },
+      opts: { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: g.email, relation }) },
+    })),
     onDone: onRevoked,
     errorPrefix: "Revoke failed",
   });
@@ -2941,6 +2965,24 @@ async function incomingAccessSection(t) {
     return [{ node: link }, d.tenant_name || d.tenant_id, d.relation];
   });
   sec.append(mTable(["Document", "Shared by", "Access"], rows, "no documents shared with you"));
+  return sec;
+}
+
+// outgoingAccessSection lists the single-document grants the signed-in user has
+// given on their own documents (loadShared, shared with a concurrent caller),
+// each with Revoke. Empty state when nothing is shared.
+async function outgoingAccessSection(t) {
+  const sec = el("div", { className: "section" });
+  sec.append(el("div", { className: "sec-head-row" }, el("span", { className: "eyebrow", textContent: "access · documents you share" })));
+  await loadShared();
+  const mine = outgoingShares.filter((d) => d.tenant_id === t.id);
+  if (!mine.length) {
+    sec.append(el("p", { className: "state-msg", textContent: "you have not shared any document" }));
+    return sec;
+  }
+  for (const d of mine) {
+    for (const g of d.grants) sec.append(grantRow(d.document_id, d, g, () => renderTenantPanel(t.id)));
+  }
   return sec;
 }
 

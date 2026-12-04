@@ -148,6 +148,9 @@ subject is missing or the check errors.
   path collision. A `tenant_id` filter on a read does not include guest documents.
   `GET /api/acl/shared-with-me` lists the caller's own incoming document grants (document,
   owner tenant, relation); the web UI uses it to mark shared documents.
+  `GET /api/acl/document-shares` is the owner-side view: the per-document grants on documents
+  in tenants the caller manages (every tenant for a system admin), one entry per grantee with
+  their strongest relation plus all relations held. Public wildcard grants and archived documents are excluded.
 - **Admin tools:** `list_tenants`, `create_tenant`, `update_tenant`, `delete_tenant`,
   `create_api_key`, `list_api_keys`, `revoke_api_key`, `rotate_api_key`, `grant_user`,
   `list_users`, `update_user_role`, `revoke_user`.

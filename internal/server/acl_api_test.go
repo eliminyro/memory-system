@@ -63,6 +63,10 @@ func (f *fakeACLService) ListIncomingDocumentGrants(context.Context) ([]service.
 	return nil, nil
 }
 
+func (f *fakeACLService) ListOutgoingDocumentShares(context.Context) ([]service.DocumentShare, error) {
+	return nil, nil
+}
+
 func grantReq(method, path, body string) *http.Request {
 	return httptest.NewRequest(method, path, strings.NewReader(body))
 }
