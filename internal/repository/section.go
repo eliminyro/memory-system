@@ -68,7 +68,9 @@ type SearchResult struct {
 
 // SearchParams groups the inputs for hybrid search.
 type SearchParams struct {
-	TenantIDs   []uuid.UUID
+	TenantIDs []uuid.UUID
+	// GuestDocIDs are individually granted documents readable outside TenantIDs.
+	GuestDocIDs []uuid.UUID
 	Embedding   pgvector.Vector
 	Query       string
 	Category    *string
@@ -412,7 +414,7 @@ func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([
 				   1 - (s.embedding <=> ?::vector) AS vec_sim
 			FROM sections s
 			JOIN documents d ON d.id = s.document_id
-			WHERE d.tenant_id IN ?
+			WHERE (d.tenant_id IN ? OR d.id IN ?)
 			  AND %s
 			  AND (?::text IS NULL OR d.category = ?)
 			  AND (?::text IS NULL OR d.subcategory = ?)
@@ -429,7 +431,7 @@ func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([
 				   ts_rank(s.tsv, plainto_tsquery('english', ?)) AS lex_rank
 			FROM sections s
 			JOIN documents d ON d.id = s.document_id
-			WHERE d.tenant_id IN ?
+			WHERE (d.tenant_id IN ? OR d.id IN ?)
 			  AND %s
 			  AND (?::text IS NULL OR d.category = ?)
 			  AND (?::text IS NULL OR d.subcategory = ?)
@@ -464,8 +466,8 @@ func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([
 
 	hidden := nonNilArray(p.HiddenDocTypes)
 	args := []any{
-		vec, tenants, p.Category, p.Category, p.Subcategory, p.Subcategory, p.DocType, p.DocType, p.Category, p.DocType, hidden, vec, pool, // semantic
-		p.Query, tenants, p.Category, p.Category, p.Subcategory, p.Subcategory, p.DocType, p.DocType, p.Category, p.DocType, hidden, p.Query, pool, // keyword
+		vec, tenants, p.GuestDocIDs, p.Category, p.Category, p.Subcategory, p.Subcategory, p.DocType, p.DocType, p.Category, p.DocType, hidden, vec, pool, // semantic
+		p.Query, tenants, p.GuestDocIDs, p.Category, p.Category, p.Subcategory, p.Subcategory, p.DocType, p.DocType, p.Category, p.DocType, hidden, p.Query, pool, // keyword
 	}
 
 	var rows []hybridRow
@@ -498,7 +500,7 @@ type hlSnippet struct {
 // the d.tenant_id filter is defense-in-depth (IDs already came from a scoped
 // result). Empty sectionIDs -> empty map, no query. Values still contain the PUA
 // sentinels so the caller can detect centering before stripping.
-func (r *SectionRepository) Snippets(ctx context.Context, tenantIDs []uuid.UUID, query string, sectionIDs []uuid.UUID, snippetChars int) (map[uuid.UUID]string, error) {
+func (r *SectionRepository) Snippets(ctx context.Context, tenantIDs []uuid.UUID, query string, sectionIDs []uuid.UUID, snippetChars int, guestDocs ...uuid.UUID) (map[uuid.UUID]string, error) {
 	out := make(map[uuid.UUID]string, len(sectionIDs))
 	if len(sectionIDs) == 0 {
 		return out, nil
@@ -513,9 +515,9 @@ func (r *SectionRepository) Snippets(ctx context.Context, tenantIDs []uuid.UUID,
 		SELECT s.id, ts_headline('english', s.content, plainto_tsquery('english', ?), ?) AS snip
 		FROM sections s
 		JOIN documents d ON d.id = s.document_id
-		WHERE s.id IN ? AND d.tenant_id IN ?`
+		WHERE s.id IN ? AND (d.tenant_id IN ? OR d.id IN ?)`
 	var rows []hlSnippet
-	if err := r.db.WithContext(ctx).Raw(sql, query, opts, sectionIDs, tenantIDs).Scan(&rows).Error; err != nil {
+	if err := r.db.WithContext(ctx).Raw(sql, query, opts, sectionIDs, tenantIDs, guestDocs).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("snippets: %w", err)
 	}
 	for _, row := range rows {
@@ -543,7 +545,7 @@ type RelatedResult struct {
 // the caller's readable tenant set (tenant_id IN tenantIDs) so no result can
 // leak a tenant outside that set. The service layer computes tenantIDs via
 // readScope/readableTenants and resolves the per-result tenant labels.
-func (r *SectionRepository) GetRelated(ctx context.Context, tenantIDs []uuid.UUID, documentID uuid.UUID, limit int) ([]RelatedResult, error) {
+func (r *SectionRepository) GetRelated(ctx context.Context, tenantIDs []uuid.UUID, documentID uuid.UUID, limit int, guestDocs ...uuid.UUID) ([]RelatedResult, error) {
 	if limit <= 0 {
 		limit = 5
 	}
@@ -561,7 +563,7 @@ func (r *SectionRepository) GetRelated(ctx context.Context, tenantIDs []uuid.UUI
 			FROM sections s
 			JOIN documents d ON d.id = s.document_id
 			WHERE s.document_id != ?
-			  AND d.tenant_id IN ?
+			  AND (d.tenant_id IN ? OR d.id IN ?)
 			  AND d.archived_at IS NULL
 			  AND s.embedding IS NOT NULL
 			  -- Target has no embedding => avg is NULL => every similarity NULL and
@@ -577,7 +579,7 @@ func (r *SectionRepository) GetRelated(ctx context.Context, tenantIDs []uuid.UUI
 		LIMIT ?
 	`
 
-	args := []any{documentID, documentID, tenantIDs, limit}
+	args := []any{documentID, documentID, tenantIDs, guestDocs, limit}
 
 	var results []RelatedResult
 	if err := r.db.WithContext(ctx).Raw(sql, args...).Scan(&results).Error; err != nil {
@@ -653,11 +655,13 @@ func (r *SectionRepository) UpdateOmitEmbedding(ctx context.Context, section *mo
 	return r.db.WithContext(ctx).Omit("Embedding").Save(section).Error
 }
 
-func (r *SectionRepository) GetByID(ctx context.Context, tenantID uuid.UUID, id uuid.UUID) (*models.Section, error) {
+// GetByID resolves a section within the tenant's read set plus any individually
+// granted guestDocs.
+func (r *SectionRepository) GetByID(ctx context.Context, tenantID uuid.UUID, id uuid.UUID, guestDocs ...uuid.UUID) (*models.Section, error) {
 	var section models.Section
 	if err := r.db.WithContext(ctx).
 		Joins("JOIN documents d ON d.id = sections.document_id").
-		Where("d.tenant_id IN ?", readTenants(tenantID)).
+		Where("(d.tenant_id IN ? OR d.id IN ?)", readTenants(tenantID), guestDocs).
 		Preload("Document").
 		First(&section, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -670,10 +674,10 @@ func (r *SectionRepository) GetByID(ctx context.Context, tenantID uuid.UUID, id 
 
 // MarkVerified sets verified_at = NOW() if the section belongs to one of the
 // caller's accessible tenants. ErrNotFound if not in scope.
-func (r *SectionRepository) MarkVerified(ctx context.Context, tenantID uuid.UUID, id uuid.UUID) error {
+func (r *SectionRepository) MarkVerified(ctx context.Context, tenantID uuid.UUID, id uuid.UUID, guestDocs ...uuid.UUID) error {
 	result := r.db.WithContext(ctx).
 		Model(&models.Section{}).
-		Where(`id = ? AND document_id IN (SELECT id FROM documents WHERE tenant_id IN ?)`, id, readTenants(tenantID)).
+		Where(`id = ? AND document_id IN (SELECT id FROM documents WHERE tenant_id IN ? OR id IN ?)`, id, readTenants(tenantID), guestDocs).
 		Update("verified_at", gorm.Expr("NOW()"))
 	if result.Error != nil {
 		return fmt.Errorf("mark verified: %w", result.Error)

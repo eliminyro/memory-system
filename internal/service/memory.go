@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -695,6 +696,120 @@ func (s *MemoryService) readScope(ctx context.Context, overrideID *uuid.UUID) ([
 	return nil, nil // not readable -> empty scope -> empty result, no leak
 }
 
+// guestDocRelations maps each document the caller holds a direct per-document
+// viewer/editor grant on to its strongest relation. Empty when a tenant_id filter
+// narrows the read: the filter must never surface other tenants.
+func (s *MemoryService) guestDocRelations(ctx context.Context, overrideID *uuid.UUID) (map[uuid.UUID]string, error) {
+	if overrideID != nil || s.authz == nil {
+		return nil, nil
+	}
+	subj, ok := auth.SubjectFromContext(ctx)
+	if !ok || subj.ID == "" {
+		return nil, nil
+	}
+	tuples, err := s.authz.ReadBySubject(ctx, subj.Type, subj.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]string)
+	for _, t := range tuples {
+		if t.ObjectType != authz.TypeDocument || t.IsUserset() ||
+			(t.Relation != authz.RelViewer && t.Relation != authz.RelEditor) {
+			continue
+		}
+		id, err := uuid.Parse(t.ObjectID)
+		if err != nil {
+			continue
+		}
+		if out[id] != authz.RelEditor {
+			out[id] = t.Relation
+		}
+	}
+	return out, nil
+}
+
+// guestDocIDs returns the documents the caller may read or edit through a direct
+// per-document grant, outside their readable tenants.
+func (s *MemoryService) guestDocIDs(ctx context.Context, overrideID *uuid.UUID) ([]uuid.UUID, error) {
+	rels, err := s.guestDocRelations(ctx, overrideID)
+	if err != nil || len(rels) == 0 {
+		return nil, err
+	}
+	out := make([]uuid.UUID, 0, len(rels))
+	for id := range rels {
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// IncomingDocumentGrant is one document shared with the caller through a direct
+// per-document grant, with its owning tenant and the caller's access.
+type IncomingDocumentGrant struct {
+	DocumentID  uuid.UUID `json:"document_id"`
+	TenantID    uuid.UUID `json:"tenant_id"`
+	TenantName  string    `json:"tenant_name,omitempty"`
+	TenantType  string    `json:"tenant_type,omitempty"`
+	Category    string    `json:"category"`
+	Subcategory *string   `json:"subcategory,omitempty"`
+	Slug        string    `json:"slug"`
+	Title       string    `json:"title"`
+	Relation    string    `json:"relation"`
+}
+
+// incomingGrants keeps the documents that reach the caller only through a direct
+// grant (owner tenant outside their read scope), ordered by owner then path.
+func incomingGrants(docs []models.Document, scope []uuid.UUID, rels map[uuid.UUID]string) []IncomingDocumentGrant {
+	inScope := make(map[uuid.UUID]struct{}, len(scope))
+	for _, id := range scope {
+		inScope[id] = struct{}{}
+	}
+	out := make([]IncomingDocumentGrant, 0, len(docs))
+	for _, d := range docs {
+		rel, ok := rels[d.ID]
+		if _, own := inScope[d.TenantID]; !ok || own {
+			continue
+		}
+		out = append(out, IncomingDocumentGrant{
+			DocumentID: d.ID, TenantID: d.TenantID, TenantName: d.TenantName, TenantType: d.TenantType,
+			Category: d.Category, Subcategory: d.Subcategory, Slug: d.Slug, Title: d.Title, Relation: rel,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.TenantName != b.TenantName {
+			return a.TenantName < b.TenantName
+		}
+		if a.Category != b.Category {
+			return a.Category < b.Category
+		}
+		return a.Slug < b.Slug
+	})
+	return out
+}
+
+// ListIncomingDocumentGrants lists the documents shared with the caller. It reads
+// only the caller's own grants (subject from ctx), so it needs no extra authz.
+func (s *MemoryService) ListIncomingDocumentGrants(ctx context.Context) ([]IncomingDocumentGrant, error) {
+	rels, err := s.guestDocRelations(ctx, nil)
+	if err != nil || len(rels) == 0 {
+		return []IncomingDocumentGrant{}, err
+	}
+	scope, err := s.readScope(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]uuid.UUID, 0, len(rels))
+	for id := range rels {
+		ids = append(ids, id)
+	}
+	docs, err := s.docs.ListByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	s.labelDocumentTenants(ctx, docs)
+	return incomingGrants(docs, scope, rels), nil
+}
+
 // auditCrossTenantRead writes a best-effort override_log row when a caller resolves
 // a read scope to a tenant outside their own membership/grant set (an admin using
 // the tenant_id override). Cheap: skipped when no sink or the target is in-scope.
@@ -794,12 +909,17 @@ func (s *MemoryService) Search(ctx context.Context, query string, category, subc
 	if len(scope) == 0 {
 		return []repository.SearchResult{}, nil // non-readable filter target
 	}
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
 	embedding, err := s.embedder.Embed(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("embed query: %w", err)
 	}
 	params := repository.SearchParams{
 		TenantIDs:      scope,
+		GuestDocIDs:    guest,
 		Embedding:      embedding,
 		Query:          query,
 		Category:       category,
@@ -832,7 +952,7 @@ func (s *MemoryService) Search(ctx context.Context, query string, category, subc
 	}
 	// Snippet step: rewrites each result's content in place via ts_headline.
 	if snippet {
-		s.applySnippets(ctx, results, query, scope)
+		s.applySnippets(ctx, results, query, scope, guest...)
 	}
 	// Async, best-effort serve-bump (D2) + access metric emit for opted-in tenants:
 	// both off the request ctx, never blocking or failing the search (bounded inside).
@@ -1036,7 +1156,11 @@ func (s *MemoryService) GetDocument(ctx context.Context, category string, subcat
 	if len(scope) == 0 {
 		return nil, fmt.Errorf("%w: document %s/%s", apperr.ErrNotFound, category, slug)
 	}
-	doc, err := s.docs.GetByPath(ctx, scope, auth.TenantIDFromContext(ctx), category, subcategory, slug)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := s.docs.GetByPath(ctx, scope, auth.TenantIDFromContext(ctx), category, subcategory, slug, guest...)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,7 +1184,10 @@ func (s *MemoryService) GetDocument(ctx context.Context, category string, subcat
 	// A read is a liveness signal: keep the doc off the access-cold path.
 	s.bumpAccessed(ctx, doc.ID)
 	s.attachEdges(ctx, &view, doc.ID, scope)
-	s.attachExpiringSoon(ctx, &view, doc)
+	// Siblings live in the owning tenant: skip for guest docs outside the caller's scope.
+	if slices.Contains(scope, doc.TenantID) {
+		s.attachExpiringSoon(ctx, &view, doc)
+	}
 	return &view, nil
 }
 
@@ -1078,7 +1205,11 @@ func (s *MemoryService) GetDocumentByID(ctx context.Context, id uuid.UUID, force
 	if len(scope) == 0 {
 		return nil, fmt.Errorf("%w: document %s", apperr.ErrNotFound, id)
 	}
-	doc, err := s.docs.GetByID(ctx, scope, id)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := s.docs.GetByID(ctx, scope, id, guest...)
 	if err != nil {
 		return nil, err
 	}
@@ -1102,7 +1233,10 @@ func (s *MemoryService) GetDocumentByID(ctx context.Context, id uuid.UUID, force
 	// A read is a liveness signal: keep the doc off the access-cold path.
 	s.bumpAccessed(ctx, doc.ID)
 	s.attachEdges(ctx, &view, doc.ID, scope)
-	s.attachExpiringSoon(ctx, &view, doc)
+	// Siblings live in the owning tenant: skip for guest docs outside the caller's scope.
+	if slices.Contains(scope, doc.TenantID) {
+		s.attachExpiringSoon(ctx, &view, doc)
+	}
 	return &view, nil
 }
 
@@ -1117,7 +1251,11 @@ func (s *MemoryService) GetDocumentHistory(ctx context.Context, docID uuid.UUID,
 	if len(scope) == 0 {
 		return nil, fmt.Errorf("%w: document %s", apperr.ErrNotFound, docID)
 	}
-	_, docErr := s.docs.GetByID(ctx, scope, docID)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	_, docErr := s.docs.GetByID(ctx, scope, docID, guest...)
 	if docErr != nil && !errors.Is(docErr, apperr.ErrNotFound) {
 		return nil, docErr
 	}
@@ -1149,14 +1287,18 @@ func (s *MemoryService) MarkVerified(ctx context.Context, sectionID uuid.UUID, o
 	if err != nil {
 		return err
 	}
-	section, err := s.sections.GetByID(ctx, tid, sectionID)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return err
+	}
+	section, err := s.sections.GetByID(ctx, tid, sectionID, guest...)
 	if err != nil {
 		return err
 	}
 	if !s.authorize(ctx, authz.TypeDocument, section.DocumentID.String(), authz.RelEditor) {
 		return fmt.Errorf("%w: not authorized to verify section %s", apperr.ErrInvalidInput, sectionID)
 	}
-	if err := s.sections.MarkVerified(ctx, tid, sectionID); err != nil {
+	if err := s.sections.MarkVerified(ctx, tid, sectionID, guest...); err != nil {
 		return err
 	}
 	// An asserted verification is auditable: it clears the section's
@@ -1602,7 +1744,11 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 		return nil, err
 	}
 
-	section, err := s.sections.GetByID(ctx, tid, sectionID)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	section, err := s.sections.GetByID(ctx, tid, sectionID, guest...)
 	if err != nil {
 		return nil, fmt.Errorf("get section: %w", err)
 	}
@@ -1648,7 +1794,7 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 		if err != nil {
 			return fmt.Errorf("lock document: %w", err)
 		}
-		fresh, err := txSections.GetByID(ctx, tid, sectionID)
+		fresh, err := txSections.GetByID(ctx, tid, sectionID, guest...)
 		if err != nil {
 			return fmt.Errorf("get section: %w", err)
 		}
@@ -1718,7 +1864,7 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 	// mark_verified stamp + audit + verify-event path (no extra authz: the write
 	// this call already passed is a stronger right than verifying).
 	if verified {
-		if err := s.sections.MarkVerified(ctx, tid, sectionID); err != nil {
+		if err := s.sections.MarkVerified(ctx, tid, sectionID, guest...); err != nil {
 			return nil, fmt.Errorf("verify section: %w", err)
 		}
 		now := time.Now()
@@ -1766,7 +1912,11 @@ func (s *MemoryService) UpdateDocumentTitle(ctx context.Context, docID uuid.UUID
 		return nil, fmt.Errorf("%w: title is required", apperr.ErrInvalidInput)
 	}
 
-	doc, err := s.docs.GetByID(ctx, repository.ReadTenants(tid), docID)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := s.docs.GetByID(ctx, repository.ReadTenants(tid), docID, guest...)
 	if err != nil {
 		return nil, fmt.Errorf("get document: %w", err)
 	}
@@ -2052,7 +2202,11 @@ func (s *MemoryService) ListDocuments(ctx context.Context, category, subcategory
 	if len(scope) == 0 {
 		return []models.Document{}, nil
 	}
-	docs, err := s.docs.List(ctx, scope, category, subcategory, opts.SlugPrefix, opts.SubcategoryPrefix, opts.OrderBy, opts.Order, opts.Limit, opts.Offset)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	docs, err := s.docs.List(ctx, scope, category, subcategory, opts.SlugPrefix, opts.SubcategoryPrefix, opts.OrderBy, opts.Order, opts.Limit, opts.Offset, guest...)
 	if err != nil {
 		return nil, err
 	}
@@ -3583,7 +3737,11 @@ func (s *MemoryService) GenerateIndex(ctx context.Context, depth string, categor
 	if len(scope) == 0 {
 		return []repository.IndexEntry{}, nil // non-readable filter target
 	}
-	return s.docs.GenerateIndex(ctx, scope, repository.IndexDepth(depth), category)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	return s.docs.GenerateIndex(ctx, scope, repository.IndexDepth(depth), category, guest...)
 }
 
 // GetRelated returns documents semantically related to the target, aggregated
@@ -3608,7 +3766,11 @@ func (s *MemoryService) GetRelated(ctx context.Context, documentID uuid.UUID, li
 	if !s.authorize(ctx, authz.TypeDocument, documentID.String(), authz.RelViewer) {
 		return nil, fmt.Errorf("%w: not authorized for document %s", apperr.ErrInvalidInput, documentID)
 	}
-	results, err := s.sections.GetRelated(ctx, scope, documentID, limit)
+	guest, err := s.guestDocIDs(ctx, overrideID)
+	if err != nil {
+		return nil, err
+	}
+	results, err := s.sections.GetRelated(ctx, scope, documentID, limit, guest...)
 	if err != nil {
 		return nil, err
 	}

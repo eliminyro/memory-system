@@ -88,14 +88,13 @@ func (r *DocumentRepository) LockByID(ctx context.Context, id uuid.UUID) (uuid.U
 	return row.ID, res.Error
 }
 
-// GetByPath resolves a document by path across the given tenant-id set. `home`
-// is the requesting tenant used only for ordering: a doc owned by `home` is
-// preferred over one in the common pool or another readable tenant when the
-// same path exists in several.
-func (r *DocumentRepository) GetByPath(ctx context.Context, tenantIDs []uuid.UUID, home uuid.UUID, category string, subcategory *string, slug string) (*models.Document, error) {
+// GetByPath resolves a document by path across the given tenant-id set plus any
+// individually granted guestDocs. `home` is the requesting tenant used only for
+// ordering: a doc owned by `home` wins, then tenant-set docs, then guest docs.
+func (r *DocumentRepository) GetByPath(ctx context.Context, tenantIDs []uuid.UUID, home uuid.UUID, category string, subcategory *string, slug string, guestDocs ...uuid.UUID) (*models.Document, error) {
 	var doc models.Document
 	q := r.db.WithContext(ctx).
-		Where("tenant_id IN ?", tenantIDs).
+		Where("(tenant_id IN ? OR id IN ?)", tenantIDs, guestDocs).
 		Where("archived_at IS NULL").
 		Where("category = ? AND slug = ?", category, slug)
 	if subcategory != nil {
@@ -103,11 +102,13 @@ func (r *DocumentRepository) GetByPath(ctx context.Context, tenantIDs []uuid.UUI
 	} else {
 		q = q.Where("subcategory IS NULL")
 	}
-	// Prefer the requesting (home) tenant's doc over the common pool / others
-	if err := q.Order(gorm.Expr("CASE WHEN tenant_id = ? THEN 0 ELSE 1 END", home)).
+	// Order(gorm.Expr) is silently ignored and First would replace a clause-based
+	// ORDER BY with its primary-key order, so the rank goes in via Take.
+	rank := clause.Expr{SQL: "CASE WHEN tenant_id = ? THEN 0 WHEN tenant_id IN ? THEN 1 ELSE 2 END, id", Vars: []any{home, tenantIDs}}
+	if err := q.Order(clause.OrderBy{Expression: rank}).
 		Preload("Sections", func(db *gorm.DB) *gorm.DB {
 			return db.Order("ordinal ASC")
-		}).First(&doc).Error; err != nil {
+		}).Take(&doc).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, fmt.Errorf("%w: document %s/%s", apperr.ErrNotFound, category, slug)
 		}
@@ -116,11 +117,12 @@ func (r *DocumentRepository) GetByPath(ctx context.Context, tenantIDs []uuid.UUI
 	return &doc, nil
 }
 
-// GetByID resolves a document by primary key, scoped to the given tenant-id set.
-func (r *DocumentRepository) GetByID(ctx context.Context, tenantIDs []uuid.UUID, id uuid.UUID) (*models.Document, error) {
+// GetByID resolves a document by primary key, scoped to the given tenant-id set
+// plus any individually granted guestDocs.
+func (r *DocumentRepository) GetByID(ctx context.Context, tenantIDs []uuid.UUID, id uuid.UUID, guestDocs ...uuid.UUID) (*models.Document, error) {
 	var doc models.Document
 	if err := r.db.WithContext(ctx).
-		Where("tenant_id IN ?", tenantIDs).
+		Where("(tenant_id IN ? OR id IN ?)", tenantIDs, guestDocs).
 		Where("archived_at IS NULL").
 		Preload("Sections", func(db *gorm.DB) *gorm.DB {
 			return db.Order("ordinal ASC")
@@ -132,6 +134,14 @@ func (r *DocumentRepository) GetByID(ctx context.Context, tenantIDs []uuid.UUID,
 		return nil, err
 	}
 	return &doc, nil
+}
+
+// ListByIDs returns the live (non-archived) documents with the given ids, without
+// sections. Callers own authorization.
+func (r *DocumentRepository) ListByIDs(ctx context.Context, ids []uuid.UUID) ([]models.Document, error) {
+	var docs []models.Document
+	err := r.db.WithContext(ctx).Where("id IN ?", ids).Where("archived_at IS NULL").Find(&docs).Error
+	return docs, err
 }
 
 // GetByIDIncludingArchived resolves a document by id across the tenant-id set
@@ -187,12 +197,12 @@ var ListOrderColumns = map[string]string{
 	"title":      "title",
 }
 
-// List returns documents across the tenant-id set, filtered by category,
+// List returns documents across the tenant-id set plus guestDocs, filtered by category,
 // subcategory (exact) or subcategoryPrefix (subtree), and pre-escaped slugPrefix,
 // ordered per orderBy/order (limit <= 0 = all; every order ends in id, D6).
-func (r *DocumentRepository) List(ctx context.Context, tenantIDs []uuid.UUID, category, subcategory *string, slugPrefix, subcategoryPrefix, orderBy, order string, limit, offset int) ([]models.Document, error) {
+func (r *DocumentRepository) List(ctx context.Context, tenantIDs []uuid.UUID, category, subcategory *string, slugPrefix, subcategoryPrefix, orderBy, order string, limit, offset int, guestDocs ...uuid.UUID) ([]models.Document, error) {
 	var docs []models.Document
-	q := r.db.WithContext(ctx).Where("tenant_id IN ?", tenantIDs).Where("archived_at IS NULL")
+	q := r.db.WithContext(ctx).Where("(tenant_id IN ? OR id IN ?)", tenantIDs, guestDocs).Where("archived_at IS NULL")
 	if category != nil {
 		q = q.Where("category = ?", *category)
 	}
@@ -358,12 +368,12 @@ type IndexEntry struct {
 }
 
 // GenerateIndex produces a tiered catalog of documents over a tenant-id set
-// (the caller's readable scope), filtering tenant_id IN (?).
+// (the caller's readable scope) plus individually granted guestDocs.
 //
 //   - summary:  one row per (tenant, category, subcategory) with COUNT and aggregated titles
 //   - category: one row per document (DocCount=1, Topics=title), filtered by category
 //   - full:     one row per document (DocCount=1, Topics=title), all categories
-func (r *DocumentRepository) GenerateIndex(ctx context.Context, tenantIDs []uuid.UUID, depth IndexDepth, category *string) ([]IndexEntry, error) {
+func (r *DocumentRepository) GenerateIndex(ctx context.Context, tenantIDs []uuid.UUID, depth IndexDepth, category *string, guestDocs ...uuid.UUID) ([]IndexEntry, error) {
 	var sql string
 	var args []any
 
@@ -378,13 +388,13 @@ func (r *DocumentRepository) GenerateIndex(ctx context.Context, tenantIDs []uuid
 			       string_agg(d.title, ', ' ORDER BY d.title)  AS topics
 			FROM documents d
 			LEFT JOIN tenants t ON t.id = d.tenant_id
-			WHERE d.tenant_id IN ?
+			WHERE (d.tenant_id IN ? OR d.id IN ?)
 			  AND d.archived_at IS NULL
 			  AND (?::text IS NULL OR d.category = ?)
 			GROUP BY d.tenant_id, t.name, d.category, d.subcategory
 			ORDER BY d.category, d.subcategory, t.name
 		`
-		args = []any{tenantIDs, category, category}
+		args = []any{tenantIDs, guestDocs, category, category}
 
 	case IndexDepthCategory:
 		sql = `
@@ -396,12 +406,12 @@ func (r *DocumentRepository) GenerateIndex(ctx context.Context, tenantIDs []uuid
 			       d.title       AS topics
 			FROM documents d
 			LEFT JOIN tenants t ON t.id = d.tenant_id
-			WHERE d.tenant_id IN ?
+			WHERE (d.tenant_id IN ? OR d.id IN ?)
 			  AND d.archived_at IS NULL
 			  AND (?::text IS NULL OR d.category = ?)
 			ORDER BY d.category, d.subcategory, d.title
 		`
-		args = []any{tenantIDs, category, category}
+		args = []any{tenantIDs, guestDocs, category, category}
 
 	case IndexDepthFull:
 		sql = `
@@ -413,11 +423,11 @@ func (r *DocumentRepository) GenerateIndex(ctx context.Context, tenantIDs []uuid
 			       d.title       AS topics
 			FROM documents d
 			LEFT JOIN tenants t ON t.id = d.tenant_id
-			WHERE d.tenant_id IN ?
+			WHERE (d.tenant_id IN ? OR d.id IN ?)
 			  AND d.archived_at IS NULL
 			ORDER BY d.category, d.subcategory, d.title
 		`
-		args = []any{tenantIDs}
+		args = []any{tenantIDs, guestDocs}
 
 	default:
 		return nil, fmt.Errorf("%w: unknown index depth %q", apperr.ErrInvalidInput, depth)

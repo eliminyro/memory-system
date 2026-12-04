@@ -10,7 +10,25 @@ import (
 	"github.com/eliminyro/memory-system/internal/auth"
 	"github.com/eliminyro/memory-system/internal/authz"
 	"github.com/eliminyro/memory-system/internal/authzseed"
+	"github.com/eliminyro/memory-system/internal/models"
 )
+
+// TestIncomingGrants guards the "shared with me" list: a document in a tenant the
+// caller can already read is not shared with them, and a document without a grant
+// never appears.
+func TestIncomingGrants(t *testing.T) {
+	member, foreign := uuid.New(), uuid.New()
+	inMember := models.Document{ID: uuid.New(), TenantID: member, Category: "a", Slug: "own"}
+	shared := models.Document{ID: uuid.New(), TenantID: foreign, TenantName: "alice", Category: "a", Slug: "doc", Title: "Doc"}
+	ungranted := models.Document{ID: uuid.New(), TenantID: foreign, Category: "a", Slug: "other"}
+	rels := map[uuid.UUID]string{inMember.ID: authz.RelViewer, shared.ID: authz.RelEditor}
+
+	got := incomingGrants([]models.Document{inMember, shared, ungranted}, []uuid.UUID{member}, rels)
+	require.Len(t, got, 1)
+	require.Equal(t, shared.ID, got[0].DocumentID)
+	require.Equal(t, authz.RelEditor, got[0].Relation)
+	require.Equal(t, "alice", got[0].TenantName)
+}
 
 // newACLUnitSvc builds a service wired only with an in-memory authz store — no
 // database at all — enough to exercise the pure ceiling-decision logic
@@ -110,4 +128,45 @@ func TestDocumentGrantTupleMapping(t *testing.T) {
 	subj := uuid.NewString()
 	require.Equal(t, authzseed.DocumentViewer(docID, subj), documentGrantTuple(docID, subj, authz.RelViewer))
 	require.Equal(t, authzseed.DocumentEditor(docID, subj), documentGrantTuple(docID, subj, authz.RelEditor))
+}
+
+// TestGuestDocIDs guards the per-document grant read scope: only the caller's own
+// direct viewer/editor tuples count, editor outranks viewer, a revoked grant
+// disappears, and a tenant_id filter never widens to guest documents.
+func TestGuestDocIDs(t *testing.T) {
+	ctx := context.Background()
+	store := authz.NewMemoryStore()
+	svc := newACLUnitSvc(store)
+	me := "guest-" + uuid.NewString()
+	viewDoc, editDoc, bothDoc, otherUsersDoc := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	require.NoError(t, store.Write(ctx, authzseed.DocumentViewer(viewDoc, me)))
+	require.NoError(t, store.Write(ctx, authzseed.DocumentEditor(editDoc, me)))
+	require.NoError(t, store.Write(ctx, authzseed.DocumentViewer(bothDoc, me)))
+	require.NoError(t, store.Write(ctx, authzseed.DocumentEditor(bothDoc, me)))
+	require.NoError(t, store.Write(ctx, authzseed.DocumentViewer(otherUsersDoc, "someone-else")))
+	// A tenant grant is a tenant-scope concern, never a guest document.
+	require.NoError(t, store.Write(ctx, authzseed.TenantViewer(uuid.New(), me)))
+	meCtx := auth.WithSubject(ctx, auth.Subject{Type: auth.SubjectTypeUser, ID: me})
+
+	got, err := svc.guestDocIDs(meCtx, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uuid.UUID{viewDoc, editDoc, bothDoc}, got)
+
+	rels, err := svc.guestDocRelations(meCtx, nil)
+	require.NoError(t, err)
+	require.Equal(t, map[uuid.UUID]string{viewDoc: authz.RelViewer, editDoc: authz.RelEditor, bothDoc: authz.RelEditor}, rels)
+
+	filter := uuid.New()
+	got, err = svc.guestDocIDs(meCtx, &filter)
+	require.NoError(t, err)
+	require.Empty(t, got, "a tenant filter must not surface guest documents")
+
+	require.NoError(t, store.Delete(ctx, authzseed.DocumentViewer(viewDoc, me)))
+	got, err = svc.guestDocIDs(meCtx, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uuid.UUID{editDoc, bothDoc}, got, "revoked grant drops out")
+
+	got, err = svc.guestDocIDs(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, got, "subjectless caller has no guest documents")
 }

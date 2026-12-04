@@ -140,6 +140,14 @@ subject is missing or the check errors.
   `revoke_tenant_access`, `grant_document_access`, `revoke_document_access`,
   `list_tenant_grants`, `list_document_grants`. The service enforces the grant-ceiling and
   fails closed, so a caller who lacks standing is refused there rather than at the tool.
+  A per-document grant makes that one document readable by the grantee through
+  `get_document`, `get_document_by_id`, `search_memory`, `list_documents`,
+  `generate_index` and `get_related`, labelled with its owning tenant. An `editor` grant
+  also allows `update_section` and `mark_verified` on it. The grant exposes no other
+  document of the owner's tenant, and a document in the caller's own tenant wins on a
+  path collision. A `tenant_id` filter on a read does not include guest documents.
+  `GET /api/acl/shared-with-me` lists the caller's own incoming document grants (document,
+  owner tenant, relation); the web UI uses it to mark shared documents.
 - **Admin tools:** `list_tenants`, `create_tenant`, `update_tenant`, `delete_tenant`,
   `create_api_key`, `list_api_keys`, `revoke_api_key`, `rotate_api_key`, `grant_user`,
   `list_users`, `update_user_role`, `revoke_user`.
