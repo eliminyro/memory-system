@@ -59,6 +59,10 @@ func (f *fakeACLService) ListDocumentGrants(context.Context, uuid.UUID) ([]servi
 	return f.docGrants, f.docGrantErr
 }
 
+func (f *fakeACLService) ListIncomingDocumentGrants(context.Context) ([]service.IncomingDocumentGrant, error) {
+	return nil, nil
+}
+
 func grantReq(method, path, body string) *http.Request {
 	return httptest.NewRequest(method, path, strings.NewReader(body))
 }

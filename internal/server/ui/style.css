@@ -30,6 +30,7 @@
   --danger:    #e57373;
   --cool:      #74a7f5;   /* "stricter mode" states, not a warning */
   --violet:    #b18bf0;
+  --shared:    #6f9cff;   /* documents shared with you via a per-document grant */
   --ring:      color-mix(in srgb, var(--accent) 55%, transparent);
   --shadow:    0 1px 0 rgba(255,255,255,.03) inset, 0 8px 24px -12px rgba(0,0,0,.7);
   --glow:      0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent), 0 6px 22px -10px color-mix(in srgb, var(--accent) 45%, transparent);
@@ -45,6 +46,7 @@
 }
 
 :root[data-theme="light"] {
+  --shared:    #2f63d8;
   --bg:        #f4f1e9;   /* warm paper, amber-biased */
   --surface:   #fbf9f4;
   --surface-2: #f0ece1;
@@ -228,7 +230,7 @@ a { color: inherit; text-decoration: none; }
 .mem-path { font-family: var(--mono); font-size: 12px; color: var(--muted); }
 .mem-path b { color: var(--accent-2); font-weight: 500; }
 .mem-title { font-size: 1.02rem; font-weight: 600; letter-spacing: -.01em; margin: .1rem 0 .25rem; }
-.mem-snip { color: var(--muted); font-size: 13.5px; margin: 0 0 .6rem; max-width: 64ch; }
+.mem-snip { color: var(--muted); font-size: 13.5px; margin: 0 0 .6rem; }
 .mem-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
 .tenant-tag { display: inline-flex; align-items: center; gap: .4rem; font-family: var(--mono); font-size: 12px; color: var(--muted); }
 .tenant-tag .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tc); }
@@ -247,13 +249,28 @@ a { color: inherit; text-decoration: none; }
 .pill--cool  { color: var(--cool);   border-color: color-mix(in srgb, var(--cool) 40%, transparent);   background: color-mix(in srgb, var(--cool) 10%, transparent); }
 .pill--danger{ color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: color-mix(in srgb, var(--danger) 10%, transparent); }
 .pill--personal { color: var(--ok);   border-color: color-mix(in srgb, var(--ok) 42%, transparent);   background: color-mix(in srgb, var(--ok) 11%, transparent); }
+.pill--guest    { color: var(--shared); border-color: color-mix(in srgb, var(--shared) 45%, transparent); background: color-mix(in srgb, var(--shared) 12%, transparent); }
 .pill--shared   { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: color-mix(in srgb, var(--warn) 12%, transparent); }
 
 /* ─────────────── document reader ─────────────── */
 .back { font-family: var(--mono); font-size: 12.5px; color: var(--muted); background: none; border: 0; cursor: pointer; padding: .3rem 0; margin-bottom: 1rem; }
 .back:hover { color: var(--accent-2); }
 .doc-title { font-size: 1.65rem; font-weight: 680; letter-spacing: -.025em; margin: .4rem 0 .55rem; text-wrap: balance; line-height: 1.2; }
-.doc-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin-bottom: 1.3rem; }
+.doc-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.doc-head { margin-bottom: 1.1rem; }
+.doc-head-row { display: flex; align-items: center; gap: 1rem; padding: .85rem 1.05rem; }
+.doc-head-main { flex: 1; min-width: 0; }
+.doc-head .doc-title { margin: 0 0 .45rem; }
+.doc-chev { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--muted); cursor: pointer; transition: transform .15s, color .15s; }
+.doc-chev:hover { color: var(--text); }
+.doc-head.open .doc-chev { transform: rotate(180deg); }
+.doc-head-body { display: flex; flex-direction: column; gap: .8rem; padding: .85rem 1.05rem 1rem; border-top: 1px solid var(--border); }
+.doc-head-body[hidden] { display: none; }
+.doc-head-info { display: flex; flex-wrap: wrap; align-items: center; gap: .8rem; }
+.doc-head-actions { display: flex; justify-content: flex-end; }
+.doc-links .sec-head-row { margin-bottom: .4rem; }
+.doc-stack { display: flex; flex-direction: column; gap: 1.1rem; }
+.doc-stack > .doc-notice { margin: 0; }
 
 .verify-banner { display: flex; gap: .85rem; align-items: flex-start; padding: 1rem 1.1rem; border-radius: 12px; margin: 1.4rem 0 1.7rem; background: color-mix(in srgb, var(--warn) 9%, var(--surface)); border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border)); }
 .verify-banner > svg { color: var(--warn); flex: none; margin-top: .15rem; }
@@ -286,7 +303,7 @@ a { color: inherit; text-decoration: none; }
 .linklike:hover { opacity: .8; }
 .sec { position: relative; margin: 0 0 1.7rem; }
 .sec::before { content: ""; position: absolute; left: -14px; top: 3px; bottom: 3px; width: 3px; border-radius: 3px; background: var(--border-2); }
-.sec:has(.prose.editable)::before { background: var(--ok); }
+.sec:has(.prose.editable)::before, .sec:has(.prose.readonly)::before { background: var(--ok); }
 .sec:has(.md-withheld)::before { background: var(--warn); }
 .sec-head { position: relative; margin: 0 0 .4rem; }
 .sec-h { display: block; margin: 0; font-size: 1.18rem; font-weight: 550; letter-spacing: -.01em; color: var(--text); }
@@ -295,7 +312,7 @@ a { color: inherit; text-decoration: none; }
 .editable { border-radius: 8px; cursor: text; transition: background .12s, box-shadow .12s; }
 .editable:hover { background: var(--surface); box-shadow: inset 0 0 0 1px var(--border-2); }
 .doc-title.editable { padding: .5rem .55rem; margin-left: -.55rem; }
-.sec-h.editable, .prose.editable { padding: .5rem .55rem; }
+.sec-h.editable, .prose.editable, .prose.readonly { padding: .5rem .55rem; }
 .sec-h.editable, .doc-title.editable { border: 1px solid transparent; }
 /* while editing, the container goes neutral so only the field's frame shows */
 .prose.editable[data-editing] { padding: 0; background: none; box-shadow: none; }

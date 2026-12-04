@@ -158,6 +158,7 @@ const ICON_UPLOAD = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none"
 // Public wildcard (user:*) member icon — deliberately not a person.
 const ICON_PUBLIC = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>';
 const ICON_PENCIL = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+const ICON_CHEV = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 const DEFAULT_TENANT_ID = "00000000-0000-0000-0000-000000000001"; // the default pool — cannot be deleted
 
 // ── Console chrome: theme + accent (client-only, localStorage-backed) ─────────
@@ -508,7 +509,7 @@ function inlineEdit(displayEl, current, onSave) {
 // editable sections) swaps it for a textarea; blurring it saves and returns to
 // the read view. expired sections show a preview and can only be
 // verified, not edited.
-function sectionEl(doc, s) {
+function sectionEl(doc, s, readOnly = false) {
   const container = el("div", { className: "sec" });
   const editable = s.status !== "expired";
 
@@ -516,7 +517,7 @@ function sectionEl(doc, s) {
   // get a faint "add heading" placeholder.
   const head = el("div", { className: "sec-head" });
   let headingEl;
-  if (editable) {
+  if (editable && !readOnly) {
     headingEl = el("h2", { className: "sec-h editable" + (s.heading ? "" : " placeholder"), textContent: s.heading || "Add heading…", title: "Click to edit" });
     headingEl.dataset.placeholder = "Add heading…";
     inlineEdit(headingEl, s.heading || "", async (heading) => {
@@ -561,14 +562,14 @@ function sectionEl(doc, s) {
         alert("Verify failed: " + err.message);
       }
     });
-    withheld.append(el("div", { className: "withheld-actions" }, verifyBtn));
+    if (!readOnly) withheld.append(el("div", { className: "withheld-actions" }, verifyBtn));
     container.append(withheld);
     return container;
   }
 
   // Verified prose — click-to-edit; blur commits PATCH content. The .prose.editable
   // child drives the green spine via .sec:has(.prose.editable)::before.
-  const prose = el("div", { className: "prose editable", title: "Click to edit" });
+  const prose = el("div", readOnly ? { className: "prose readonly" } : { className: "prose editable", title: "Click to edit" });
   function renderRead() {
     prose.replaceChildren();
     const { frontmatter, body } = splitFrontmatter(s.content);
@@ -611,10 +612,12 @@ function sectionEl(doc, s) {
     autoGrow(ta);
     ta.focus();
   }
-  prose.addEventListener("click", (e) => {
-    if (e.target.closest("a")) return; // let links work normally
-    enterEdit();
-  });
+  if (!readOnly) {
+    prose.addEventListener("click", (e) => {
+      if (e.target.closest("a")) return; // let links work normally
+      enterEdit();
+    });
+  }
   container.append(prose);
   return container;
 }
@@ -908,12 +911,126 @@ async function loadHistory(doc, panel, countEl) {
   renderHistory(panel, doc, entries);
 }
 
+// EDGE_LABELS reads an edge from this document's point of view: [outgoing, incoming].
+const EDGE_LABELS = {
+  continues_from: ["continues from", "continues to"],
+  supersedes: ["supersedes", "superseded by"],
+  derived_from: ["derived from", "source of"],
+  includes: ["includes", "included in"],
+  depends_on: ["depends on", "required by"],
+  relates_to: ["relates to", "relates to"],
+};
+
+function edgeLabel(e) {
+  const incoming = e.direction === "incoming";
+  const pair = EDGE_LABELS[e.edge_type];
+  if (pair) return pair[incoming ? 1 : 0];
+  const name = (e.edge_type || "link").replace(/_/g, " ");
+  return incoming ? `${name} (from)` : name;
+}
+
+// tenantTag renders the owner dot + name; a shared document takes the shared accent.
+function tenantTag(id, name, shared) {
+  const tag = el("span", { className: "tenant-tag" }, el("span", { className: "dot" }), document.createTextNode(name || id));
+  tag.style.setProperty("--tc", shared ? "var(--shared)" : tenantColor(id));
+  return tag;
+}
+
+// docHeader builds the collapsible header card: title + one meta line when closed;
+// path, age, share note, links and Delete when open. Only the chevron toggles.
+function docHeader(doc, share, readOnly) {
+  const card = el("div", { className: "doc-head card" });
+
+  const titleEl = el("h1", { className: "doc-title" + (readOnly ? "" : " editable"), textContent: doc.title || doc.slug || "" });
+  if (!readOnly) {
+    inlineEdit(titleEl, doc.title || "", async (title) => {
+      const updated = await apiFetch("/documents/" + doc.id, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title }),
+      });
+      doc.title = updated.title;
+      return updated.title;
+    });
+  }
+
+  const meta = el("div", { className: "doc-meta" });
+  if (doc.tenant_id) meta.append(tenantTag(doc.tenant_id, doc.tenant_name, !!share));
+  if (doc.doc_type) meta.append(el("span", { className: "pill", textContent: doc.doc_type }));
+  if (share) meta.append(el("span", { className: "pill pill--guest", textContent: "shared · " + share.relation }));
+  if (doc.expires_in_days != null) {
+    meta.append(el("span", { className: "pill pill--warn", textContent: `expires in ${doc.expires_in_days} day${doc.expires_in_days === 1 ? "" : "s"}` }));
+  }
+
+  const chev = el("button", { className: "doc-chev", type: "button", title: "Show details" }, icon(ICON_CHEV));
+  chev.setAttribute("aria-expanded", "false");
+  chev.setAttribute("aria-label", "Show details");
+  const row = el("div", { className: "doc-head-row" }, el("div", { className: "doc-head-main" }, titleEl, meta), chev);
+
+  const body = el("div", { className: "doc-head-body" });
+  body.hidden = true;
+
+  const path = el("div", { className: "mem-path" });
+  const prefix = [doc.category, doc.subcategory].filter(Boolean).join("/");
+  if (prefix) path.append(document.createTextNode(prefix + " · "));
+  path.append(el("b", { textContent: doc.slug || "" }));
+  const info = el("div", { className: "doc-head-info" }, path);
+  if (doc.updated_at) info.append(el("span", { className: "muted mono", textContent: "edited " + relAge(doc.updated_at) + " ago" }));
+  body.append(info);
+
+  if (share) {
+    const note = share.relation === "editor" ? "you can edit it · only the owner can delete it" : "only the owner can edit or delete it";
+    body.append(el("div", { className: "muted mono", textContent: `shared with you by ${doc.tenant_name || doc.tenant_id} · ${note}` }));
+  }
+
+  // Typed edges (edges-on-read), display-only: an edge carries path/title but no id.
+  if (Array.isArray(doc.edges) && doc.edges.length) {
+    const links = el("div", { className: "doc-links" });
+    links.append(el("div", { className: "sec-head-row" },
+      el("span", { className: "eyebrow", textContent: "links · " + doc.edges.length })));
+    for (const e of doc.edges) {
+      const lrow = el("div", { className: "grant-row" });
+      lrow.append(el("span", { className: "pill", textContent: edgeLabel(e) }));
+      const subj = el("span", { className: "subj" }, el("b", { textContent: e.path || "" }));
+      if (e.title) subj.append(document.createTextNode(" — " + e.title));
+      lrow.append(subj);
+      if (e.archived) lrow.append(el("span", { className: "pill pill--danger", textContent: "archived" }));
+      links.append(lrow);
+    }
+    body.append(links);
+  }
+
+  if (!share) {
+    const delBtn = el("button", { textContent: "Delete", className: "btn btn--danger", type: "button", title: "Delete document" });
+    wireDestructiveAction(delBtn, {
+      confirm: "Delete this document?",
+      request: { path: "/documents/" + doc.id, opts: { method: "DELETE" } },
+      onDone: renderBrowse,
+      errorPrefix: "Delete failed",
+    });
+    body.append(el("div", { className: "doc-head-actions" }, delBtn));
+  }
+
+  const toggle = () => {
+    const open = body.hidden;
+    body.hidden = !open;
+    card.classList.toggle("open", open);
+    chev.setAttribute("aria-expanded", String(open));
+    const label = open ? "Hide details" : "Show details";
+    chev.title = label;
+    chev.setAttribute("aria-label", label);
+  };
+  chev.addEventListener("click", toggle);
+  card.append(row, body);
+  return card;
+}
+
 async function showDocument(id) {
   const seq = ++_renderSeq;
   view.replaceChildren(el("p", { className: "state-msg", textContent: "loading…" }));
   let doc;
   try {
-    doc = await apiFetch(`/documents/${id}`);
+    [doc] = await Promise.all([apiFetch(`/documents/${id}`), loadShared()]);
   } catch (err) {
     if (seq !== _renderSeq) return; // a newer render superseded us — stay silent
     showError(err);
@@ -924,52 +1041,18 @@ async function showDocument(id) {
 
   view.append(backButton("← Memories", goBack));
 
-  // path line (category/subcategory · slug)
-  const path = el("div", { className: "mem-path" });
-  const prefix = [doc.category, doc.subcategory].filter(Boolean).join("/");
-  if (prefix) path.append(document.createTextNode(prefix + " · "));
-  path.append(el("b", { textContent: doc.slug || "" }));
-  view.append(path);
-
-  // title — inline click-to-edit (PATCH /documents/{id})
-  const titleEl = el("h1", { className: "doc-title editable", title: "Click to edit", textContent: doc.title || doc.slug || "" });
-  inlineEdit(titleEl, doc.title || "", async (title) => {
-    const updated = await apiFetch("/documents/" + doc.id, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title }),
-    });
-    doc.title = updated.title;
-    return updated.title;
-  });
-  view.append(titleEl);
-
-  // meta row: tenant tag + doc_type + edited age + delete (DELETE /documents/{id})
-  const meta = el("div", { className: "doc-meta" });
-  if (doc.tenant_id) {
-    const tag = el("span", { className: "tenant-tag" }, el("span", { className: "dot" }), document.createTextNode(doc.tenant_name || doc.tenant_id));
-    tag.style.setProperty("--tc", tenantColor(doc.tenant_id));
-    meta.append(tag);
-  }
-  if (doc.doc_type) meta.append(el("span", { className: "pill", textContent: doc.doc_type }));
-  if (doc.updated_at) meta.append(el("span", { className: "muted mono", textContent: "edited " + relAge(doc.updated_at) + " ago" }));
-  meta.append(el("span", { className: "spacer" }));
-  const delBtn = el("button", { textContent: "Delete", className: "btn btn--danger", type: "button", title: "Delete document" });
-  wireDestructiveAction(delBtn, {
-    confirm: "Delete this document?",
-    request: { path: "/documents/" + doc.id, opts: { method: "DELETE" } },
-    onDone: renderBrowse,
-    errorPrefix: "Delete failed",
-  });
-  meta.append(delBtn);
-  view.append(meta);
+  // share is set when the doc reaches the caller only through a per-document grant:
+  // viewers get no edit controls, editors edit but never delete.
+  const share = sharedById.get(doc.id);
+  const readOnly = !!share && share.relation !== "editor";
+  view.append(docHeader(doc, share, readOnly));
 
   const sections = doc.sections || [];
   const needing = sections.filter((s) => s.status === "needs_verification" || s.status === "expired").length;
 
   // Sub-tabs: Document (live sections, active by default) and Changes (mutation
   // history, lazy-loaded on first open). Both panels live here; one is shown.
-  const docPanel = el("div", { className: "tab-panel" });
+  const docPanel = el("div", { className: "tab-panel doc-stack" });
   const changesPanel = el("div", { className: "tab-panel", hidden: true });
   const body = el("div", { className: "doc-body" });
 
@@ -994,15 +1077,7 @@ async function showDocument(id) {
     docPanel.append(notice);
   }
 
-  // Advisory expiry nudge: a prunable doc's remaining life, then same-type siblings
-  // the sweep will evict within 7 days.
-  if (doc.expires_in_days != null) {
-    const enotice = el("div", { className: "doc-notice" }, icon(ICON_WARN));
-    enotice.append(el("span", {},
-      document.createTextNode("expires in "),
-      el("b", { textContent: `${doc.expires_in_days} day${doc.expires_in_days === 1 ? "" : "s"}` })));
-    docPanel.append(enotice);
-  }
+  // Same-type siblings the expiry sweep will evict within 7 days.
   if (Array.isArray(doc.type_expiring_soon) && doc.type_expiring_soon.length) {
     const soon = doc.type_expiring_soon;
     const snotice = el("div", { className: "doc-notice" }, icon(ICON_WARN));
@@ -1021,27 +1096,8 @@ async function showDocument(id) {
     docPanel.append(list);
   }
 
-  // Typed edges (edges-on-read). Display-only: EdgeView carries path/title but no
-  // endpoint id, and showDocument needs an id — so no navigation, no link picker.
-  if (Array.isArray(doc.edges) && doc.edges.length) {
-    const links = el("div", { className: "doc-links" });
-    links.append(el("div", { className: "sec-head-row" },
-      el("span", { className: "eyebrow", textContent: "links · " + doc.edges.length })));
-    for (const e of doc.edges) {
-      const row = el("div", { className: "grant-row" });
-      row.append(el("span", { className: "pill", textContent: e.edge_type || "edge" }));
-      const subj = el("span", { className: "subj" }, el("b", { textContent: e.path || "" }));
-      if (e.title) subj.append(document.createTextNode(" — " + e.title));
-      row.append(subj);
-      row.append(el("span", { className: "gchain", textContent: e.direction === "incoming" ? "← incoming" : "→ outgoing" }));
-      if (e.archived) row.append(el("span", { className: "pill pill--danger", textContent: "archived" }));
-      links.append(row);
-    }
-    docPanel.append(links);
-  }
-
   body.append(el("div", { className: "sec-head-row" }, el("span", { className: "eyebrow", textContent: "sections · " + sections.length })));
-  for (const s of sections) body.append(sectionEl(doc, s));
+  for (const s of sections) body.append(sectionEl(doc, s, readOnly));
   docPanel.append(body);
 
   const chgCount = el("span", { className: "c tnum" });
@@ -1064,6 +1120,9 @@ async function showDocument(id) {
 function renderSearchResults(results) {
   view.replaceChildren();
   view.append(...memHead());
+  const chips = scopeChips();
+  if (chips) view.append(chips);
+  results = results.filter((r) => scopeShows(sharedById.has(r.document_id)));
   if (!results.length) {
     view.append(el("p", { className: "state-msg", textContent: "no results" }));
     return;
@@ -1072,7 +1131,9 @@ function renderSearchResults(results) {
   if (legend) view.append(legend);
   const list = el("div", { className: "mem-list" });
   for (const r of results) {
+    const share = sharedById.get(r.document_id);
     list.append(memCard({
+      shared: share && share.relation,
       pathPrefix: [r.category, r.subcategory].filter(Boolean).join("/"),
       pathBold: r.slug,
       title: r.doc_title,
@@ -1097,12 +1158,21 @@ async function renderBrowse() {
   // A freshly-bootstrapped tenant with zero documents can yield JSON null here
   // (and older servers still do); coerce to [] so we never iterate a non-array.
   const tf = memFilter ? `&tenant_id=${encodeURIComponent(memFilter.id)}` : "";
-  const entries = (await apiFetch(`/index?depth=summary${tf}`)) || [];
+  const [idx] = await Promise.all([apiFetch(`/index?depth=summary${tf}`), loadShared()]);
   if (seq !== _renderSeq) return; // discard stale render (B7)
+  // Buckets of a tenant the caller reaches only through grants are replaced by the
+  // per-document shared cards below.
+  if (!sharedDocs.length) memScope = "all";
+  const sharedTenants = new Set(sharedDocs.map((d) => d.tenant_id));
+  const entries = (idx || []).filter((e) => !sharedTenants.has(e.tenant_id));
+  const sharedShown = !memFilter && scopeShows(true) ? sharedDocs : [];
+  const entriesShown = scopeShows(false) ? entries : [];
   view.replaceChildren();
   view.append(...memHead());
+  const chips = scopeChips();
+  if (chips) view.append(chips);
 
-  if (!entries.length) {
+  if (!entriesShown.length && !sharedShown.length) {
     view.append(el("p", {
       className: "state-msg",
       textContent: "No memories yet — import an archive from a tenant's page (Tenants tab), or add memories via your MCP client / the API.",
@@ -1113,7 +1183,7 @@ async function renderBrowse() {
   // Each index summary row (a category/subcategory bucket) is one card; clicking
   // it drills into that bucket's documents.
   const list = el("div", { className: "mem-list" });
-  for (const e of entries) {
+  for (const e of entriesShown) {
     const label = e.subcategory || e.category;
     const countText = e.doc_count != null ? ` (${e.doc_count})` : "";
     list.append(memCard({
@@ -1124,6 +1194,17 @@ async function renderBrowse() {
       tenantId: e.tenant_id,
       tenantName: e.tenant_name,
       onClick: () => { navStack.push(renderBrowse); renderCategoryDocs(e.category, e.subcategory || null, e.tenant_id); },
+    }));
+  }
+  for (const d of sharedShown) {
+    list.append(memCard({
+      pathPrefix: [d.category, d.subcategory].filter(Boolean).join("/"),
+      pathBold: d.slug,
+      title: d.title || d.slug,
+      tenantId: d.tenant_id,
+      tenantName: d.tenant_name,
+      shared: d.relation,
+      onClick: () => { navStack.push(renderBrowse); showDocument(d.document_id); },
     }));
   }
   view.append(list);
@@ -1148,7 +1229,7 @@ async function renderCategoryDocs(category, subcategory, tenantId) {
 
   let docs;
   try {
-    docs = (await apiFetch(`/documents?${pageParams(0)}`)) || [];
+    docs = ((await Promise.all([apiFetch(`/documents?${pageParams(0)}`), loadShared()]))[0]) || [];
   } catch (err) {
     if (seq !== _renderSeq) return; // a newer render superseded us — stay silent
     showError(err);
@@ -1169,7 +1250,9 @@ async function renderCategoryDocs(category, subcategory, tenantId) {
   const list = el("div", { className: "mem-list" });
   const appendDocs = (rows) => {
     for (const doc of rows) {
+      const share = sharedById.get(doc.id);
       list.append(memCard({
+        shared: share && share.relation,
         pathPrefix: [doc.category || category, doc.subcategory || subcategory].filter(Boolean).join("/"),
         pathBold: doc.slug,
         title: doc.title || doc.slug,
@@ -1238,7 +1321,7 @@ async function runSearch(q) {
   view.replaceChildren(el("p", { className: "state-msg", textContent: "searching…" }));
   try {
     const tf = memFilter ? `&tenant_id=${encodeURIComponent(memFilter.id)}` : "";
-    const resp = await apiFetch(`/search?q=${encodeURIComponent(q)}&limit=20${tf}`);
+    const [resp] = await Promise.all([apiFetch(`/search?q=${encodeURIComponent(q)}&limit=20${tf}`), loadShared()]);
     if (seq !== _renderSeq) return; // discard stale render (B7)
     renderSearchResults(resp.results || []); // envelope: {results}
   } catch (err) {
@@ -1268,6 +1351,32 @@ function wireSearch() {
 // The per-tenant panel's "view memories" link sets it; the chip's ✕ clears it.
 let memFilter = null;
 
+// sharedDocs caches GET /acl/shared-with-me: documents the caller reaches only
+// through a per-document grant. sharedById indexes them by document id.
+let sharedDocs = [];
+const sharedById = new Map();
+async function loadShared() {
+  try { sharedDocs = (await apiFetch("/acl/shared-with-me")) || []; } catch { sharedDocs = []; }
+  sharedById.clear();
+  for (const d of sharedDocs) sharedById.set(d.document_id, d);
+}
+
+// memScope narrows the Memories list: all | mine | shared.
+let memScope = "all";
+const scopeShows = (isShared) => memFilter || memScope === "all" || (memScope === "shared") === isShared;
+
+// scopeChips renders the All / Mine / Shared with me filter; null when nothing is shared.
+function scopeChips() {
+  if (!sharedDocs.length || memFilter) return null;
+  const wrap = el("div", { className: "filterchips" });
+  for (const [key, label] of [["all", "All"], ["mine", "Mine"], ["shared", `Shared with me · ${sharedDocs.length}`]]) {
+    const b = el("button", { className: "fchip" + (memScope === key ? " on" : ""), type: "button", textContent: label });
+    b.addEventListener("click", () => { memScope = key; renderMemories().catch(showError); });
+    wrap.append(b);
+  }
+  return wrap;
+}
+
 // tenantColor derives a stable color from a tenant id so the same tenant always
 // renders in the same hue across results, legend, chip and panel badge.
 function tenantColor(id) {
@@ -1282,6 +1391,7 @@ function tenantColor(id) {
 function memCard(opts) {
   const card = el("a", { className: "mem-card" });
   if (opts.tenantId) card.style.setProperty("--tc", tenantColor(opts.tenantId));
+  if (opts.shared) card.style.setProperty("--tc", "var(--shared)"); // per-document grant: shared accent
   const path = el("span", { className: "mem-path" });
   if (opts.pathPrefix) path.append(document.createTextNode(opts.pathPrefix));
   if (opts.pathBold) {
@@ -1298,6 +1408,7 @@ function memCard(opts) {
     if (opts.tenantType === "shared") tag.append(el("span", { className: "pill pill--shared", textContent: "shared" }));
     meta.append(tag);
   }
+  if (opts.shared) meta.append(el("span", { className: "pill pill--guest", textContent: "shared with you · " + opts.shared }));
   meta.append(el("span", { className: "spacer" }));
   // A dormant (archived-fallback) hit gets its own neutral pill before the status.
   if (opts.dormant) meta.append(el("span", { className: "pill", textContent: "dormant" }));
@@ -1878,7 +1989,7 @@ async function renderConfig() {
     const psec = el("div", { className: "section" });
     for (const r of pol.rows) psec.append(policyRow(r.doc_type, eff[r.doc_type] || {}));
     panel.append(psec);
-    view.append(panel);
+    panels.append(panel);
     initRockers(panel, (btn, seg) => {
       const prow = seg.closest(".toggle-row");
       const flash = prow.querySelector(".flash");
@@ -2008,9 +2119,11 @@ function mShortId(id) { return id ? { text: String(id).slice(0, 8), title: Strin
 // {text,title} tooltip cell); an empty rows list renders the `empty` message.
 function mTable(headers, rows, empty) {
   if (!rows.length) return el("p", { className: "state-msg", textContent: empty });
-  const td = (c) => (c && typeof c === "object" && "text" in c)
-    ? el("td", { textContent: c.text, title: c.title || "" })
-    : el("td", { textContent: String(c) });
+  const td = (c) => (c && typeof c === "object" && "node" in c)
+    ? el("td", {}, c.node)
+    : (c && typeof c === "object" && "text" in c)
+      ? el("td", { textContent: c.text, title: c.title || "" })
+      : el("td", { textContent: String(c) });
   const thead = el("thead", {}, el("tr", {}, ...headers.map((hd) => el("th", { textContent: hd }))));
   const tbody = el("tbody", {}, ...rows.map((cells) => el("tr", {}, ...cells.map(td))));
   return el("div", { className: "admin-table-wrap" }, el("table", { className: "admin-table" }, thead, tbody));
@@ -2281,6 +2394,10 @@ async function renderTenantPanel(id) {
     try { keys = (await apiFetch(`/admin/tenants/${id}/keys`)) || []; }
     catch (err) { keys = null; panel.append(el("div", { className: "section" }, el("p", { className: "state-msg state-err", textContent: "Failed to load keys: " + err.message }))); }
     if (keys) panel.append(keysSection(t, keys, () => renderTenantPanel(id)));
+    // Incoming grants belong to the signed-in user: only their own tenant shows them.
+    if (storableTenants.some((x) => x.tenant.id === t.id && x.relation === "owner")) {
+      panel.append(await incomingAccessSection(t));
+    }
     panel.append(importSection(id));
   } else {
     // Shared: Members/ACL + per-doc guest sharing + Import. No API keys (refused
@@ -2806,6 +2923,25 @@ function grantRow(docID, doc, g, onRevoked) {
     errorPrefix: "Revoke failed",
   });
   return el("div", { className: "grant-row" }, el("span", { className: "subj", textContent: g.email || "" }), chain, el("div", { className: "row-actions" }, revoke));
+}
+
+// incomingAccessSection lists the documents shared with the signed-in user
+// (GET /acl/shared-with-me): document link, owner and access level.
+async function incomingAccessSection(t) {
+  const sec = el("div", { className: "section" });
+  sec.append(el("div", { className: "sec-head-row" }, el("span", { className: "eyebrow", textContent: "access · documents shared with you" })));
+  await loadShared();
+  const rows = sharedDocs.map((d) => {
+    const link = el("a", { href: "#memories", textContent: [d.category, d.subcategory, d.slug].filter(Boolean).join("/"), title: d.title || "" });
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      navStack.push(() => renderTenantPanel(t.id));
+      showDocument(d.document_id);
+    });
+    return [{ node: link }, d.tenant_name || d.tenant_id, d.relation];
+  });
+  sec.append(mTable(["Document", "Shared by", "Access"], rows, "no documents shared with you"));
+  return sec;
 }
 
 function keysSection(t, keys, refresh) {

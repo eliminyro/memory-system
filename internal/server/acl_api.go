@@ -24,6 +24,7 @@ type aclService interface {
 	GrantDocumentAccess(ctx context.Context, docID uuid.UUID, email, relation string) error
 	RevokeDocumentAccess(ctx context.Context, docID uuid.UUID, email, relation string) error
 	ListDocumentGrants(ctx context.Context, docID uuid.UUID) ([]service.Grant, error)
+	ListIncomingDocumentGrants(ctx context.Context) ([]service.IncomingDocumentGrant, error)
 }
 
 // aclAPIHandler backs /api/acl/*, mounted on the main /api mux behind bearer +
@@ -44,6 +45,7 @@ func (h *aclAPIHandler) mux() *http.ServeMux {
 	m.HandleFunc("GET /documents/{id}/grants", h.listDocumentGrants)
 	m.HandleFunc("POST /documents/{id}/grants", h.grantDocumentAccess)
 	m.HandleFunc("DELETE /documents/{id}/grants", h.revokeDocumentAccess)
+	m.HandleFunc("GET /shared-with-me", h.listSharedWithMe)
 	return m
 }
 
@@ -174,4 +176,15 @@ func (h *aclAPIHandler) revokeDocumentAccess(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// listSharedWithMe lists the documents shared with the caller. The service reads
+// only the caller's own grants, so any authenticated user may call it.
+func (h *aclAPIHandler) listSharedWithMe(w http.ResponseWriter, r *http.Request) {
+	grants, err := h.memory.ListIncomingDocumentGrants(r.Context())
+	if err != nil {
+		writeACLErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, jsonList(grants))
 }

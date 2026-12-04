@@ -66,7 +66,7 @@ func snippetWindow(raw string, chars int) string {
 // skipped, so their blanked body is never reconstructed. Best-effort: a query
 // error leaves results as full content (the snippet=false shape), never a failed
 // search or a leak. tenantIDs is the request's readable scope (defense-in-depth).
-func (s *MemoryService) applySnippets(ctx context.Context, results []repository.SearchResult, query string, tenantIDs []uuid.UUID) {
+func (s *MemoryService) applySnippets(ctx context.Context, results []repository.SearchResult, query string, tenantIDs []uuid.UUID, guestDocs ...uuid.UUID) {
 	if s.sections == nil {
 		return
 	}
@@ -79,7 +79,7 @@ func (s *MemoryService) applySnippets(ctx context.Context, results []repository.
 	if len(ids) == 0 {
 		return
 	}
-	snips, err := s.sections.Snippets(ctx, tenantIDs, query, ids, s.effectiveSnippetChars())
+	snips, err := s.sections.Snippets(ctx, tenantIDs, query, ids, s.effectiveSnippetChars(), guestDocs...)
 	if err != nil {
 		slog.Default().Warn("snippet fetch failed; returning full content", "error", err)
 		return
