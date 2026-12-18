@@ -179,11 +179,6 @@ Every newly created tenant — the bootstrap founding tenant, an auto-provisione
 personal tenant, and any tenant an admin creates — is initialized with a
 **safe-by-default bundle**:
 
-- **`staleness_mode=hard`** — a recalled record older than its doc_type's
-  **expiration age** is **withheld** from results until it is re-verified, while one
-  past its (shorter) **verification age** is still served with a re-verify nudge.
-  Withholding is age-based only (no content inspection). Recall-time signal only —
-  it never deletes. Expiration is opt-in per doc_type (unset ⇒ nothing withheld).
 - **`cleanup_scan_enabled=true`** — the nightly scanner walks this tenant for
   near-duplicate candidates, enqueuing each pair into the review queue
   (`get_cleanup_queue`). It no longer archives or deletes on a timer.
@@ -199,19 +194,16 @@ already have. See [Configuration](../README.md#configuration).
 
 ### This bundle depends on the client verifying on recall
 
-Hard staleness **withholds** an expired record from recall until it is re-verified —
-the server does not delete it. So an actively-used document keeps surfacing only
-if **the assistant re-verifies or updates it when it reads it**. The memory tools
-support this directly: `mark_verified` after confirming a record still holds,
-`update_section` when it has drifted. Each verify or update resets the record's
-freshness clock. `mark_verified` is the only path an agent has to an expired
-record; `force_read` is an **admin-only** break-glass peek that reveals the body
-once without resetting the clock — a non-admin `force_read` leaves it withheld.
+A recalled section can carry a `needs_verification` flag, set by `flag_changed`
+when a path in its `verify_hints` changes. The server never withholds or deletes
+a flagged record: the assistant has to act on the flag. It calls `mark_verified`
+after confirming a record still holds, or `update_section` when it has drifted.
+`force_read` is an audited break-glass read; it records the access and withholds
+nothing.
 
-So the safe bundle is only half a server-side setting; the other half is a
-client-side habit. Make sure the assistant that talks to this instance is told
-to verify-on-recall, and to retire outdated knowledge deliberately — supersede,
-update, or delete — since no automated sweep runs by default. The ready-to-paste
+Make sure the assistant that talks to this instance is told to verify-on-recall,
+and to retire outdated knowledge deliberately — supersede, update, or delete —
+since no automated sweep runs by default. The ready-to-paste
 [memory usage prompt](memory-usage-prompt.md) already includes exactly this
 guidance — drop it into your agent's system prompt.
 
@@ -221,8 +213,7 @@ By default there is **no automated time-based deletion** — nothing archives or
 deletes documents on a timer. Knowledge retirement is **agent-driven** and
 deliberate: supersede an entry (a `supersedes` edge archives its target and purges
 its content, leaving a lineage-only tombstone — the archived content is not
-recoverable), update it in place, or delete it. The staleness setting above is only
-a **recall-time signal** — `advisory` warns, `hard` withholds — and never deletes.
+recoverable), update it in place, or delete it.
 
 A **retention sweep** (`retention_sweep_enabled`, on by default; config page or
 `RETENTION_SWEEP_ENABLED`) hard-deletes perishable documents once past their lifespan.
@@ -239,13 +230,6 @@ FTS rows, edges) plus a `deletion_events` audit row (reason `retention_sweep`) �
 is **not recoverable**. Preview it first: the `lint_memory` `retention_candidate`
 finding runs the candidate query without deleting, regardless of toggle state, so you
 can see the blast radius before flipping the toggle on.
-
-Staleness also feeds retrieval **ranking**: the global `staleness_penalty`
-(config page / `MEMORY_STALENESS_PENALTY`, default `0.2`, `0` = off) down-weights
-a doc verified past its `doc_type` **verification age** so it ranks below
-equally-relevant fresh ones, down to `1-penalty` at 2× that age. This re-ranks
-only — a down-weighted doc still appears, just lower; nothing is deleted. Ranking
-rides the verification age, independent of the tenant mode and of the expiration age.
 
 ---
 
@@ -333,7 +317,7 @@ An agent's operating instructions can live in the same tenant as its knowledge,
 under `prompts/<agent>/<slug>` — `<agent>` is the consuming agent (the required
 subcategory, e.g. `derpy`), `<slug>` names one instruction document (`persona`,
 `no-slop`). These are doc_type `prompt`, and the seeded `prompt` policy row exempts
-them from **all** curation: never stale/withheld, never duplicate-guarded, never
+them from **all** curation: never flagged, never duplicate-guarded, never
 scanned or linted or pruned, not embedded, and absent from unfiltered
 `search_memory` (pass `category=prompts` or `doc_type=prompt` to include them).
 
@@ -403,11 +387,11 @@ When on, the tenant appends to the append-only `metric_events` log on each **`ac
 **`cleanup`** (a retention-sweep delete). All emitters are best-effort and off the
 critical path — a metrics write never breaks a read, verify, or delete. The cleanup
 scanner prunes rows older than `metrics_retention_days` (default 90) on each cycle,
-alongside the mutation-history prune. Stale and expired counts are **live gauges**
+alongside the mutation-history prune. Flagged and archived counts are **live gauges**
 (computed COUNT queries over current section state), not events.
 
 `GET /api/admin/metrics` (system admins only) returns a JSON summary — event counts
-over the window, the stale/expired gauges, and the top-accessed documents. It takes
+over the window, the flagged/archived gauges, and the top-accessed documents. It takes
 `days` (or `window`, default 30) and `top` (default 10) query params. The admin
 **Metrics** dashboard page (`/ui`, `#metrics`) renders this summary. The aggregation is
 Prometheus-shaped — counters keyed tenant × doc_type × event_type, gauges tenant ×

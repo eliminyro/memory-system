@@ -45,10 +45,9 @@ the now-empty document too). Nothing on the server retires knowledge for you —
 pruning outdated records is your job, done deliberately.
 
 **Respect staleness and verification.** A recalled record may be flagged as
-needing verification (stale, and it references something that can change).
-Depending on the instance's staleness mode this is surfaced as a warning
-(advisory) or the record's content is withheld until you re-verify it (hard).
-Either way, do not act on a stale record blindly — confirm it against the
+needing verification (a file or symbol it references has changed). This is a
+warning; the content is still returned.
+Do not act on a flagged record blindly — confirm it against the
 current source of truth first, then either `mark_verified` if it still holds or
 `update_section` with the correction. The server never deletes or archives a
 record on its own for being stale; keeping the store true is your job, done on

@@ -29,7 +29,7 @@ headless agents and CI authenticate with API keys; humans sign in over OAuth/OID
 It runs as a single Go binary serving MCP over HTTP. Each section is embedded **before any
 database write**, so a provider failure never leaves a half-written document; on search,
 vector candidates by cosine distance are fused with lexical candidates from Postgres
-full-text search. A per-`doc_type` staleness model and an optional near-duplicate guard keep
+full-text search. A verification-flag model and an optional near-duplicate guard keep
 the corpus healthy; retiring outdated knowledge is agent-driven (supersede, update, or
 delete), not a timed sweep. Every request passes a Zanzibar-style, relationship-based
 **authorization engine** — one decision point over relation tuples — fed by two auth paths:
@@ -59,9 +59,9 @@ upstream IdP). Data is tenant-scoped with an optional shared "common" pool; a ca
   they hold a direct `viewer`/`member`/`manager`/`admin` grant on), with each result
   labeled by its owning tenant and an optional `tenant_id` filter to narrow to one.
   Admins are not expanded to every tenant, and writes stay single-tenant.
-- **Staleness & verification** — per-`doc_type` freshness thresholds as a recall-time
-  *signal*: `off` (none), `advisory` (warn in the response), or `hard` (withhold stale
-  content until re-verified). The signal never deletes.
+- **Verification flags** — a section is flagged as needing verification when a path in its
+  `verify_hints` changes (`flag_changed`); agents clear the flag with `mark_verified`. The
+  flag is a recall-time warning and never withholds content or deletes.
 - **Agent-driven retirement, plus an opt-in sweep** — by default nothing deletes on a
   timer. Agents retire knowledge deliberately: supersede an entry (a `supersedes` edge
   archives its target and purges its content into a lineage-only tombstone; the content is
@@ -79,7 +79,7 @@ upstream IdP). Data is tenant-scoped with an optional shared "common" pool; a ca
   can POST a per-scan JSON summary to a configurable webhook, plus a companion sweep that
   hard-deletes long-dead (revoked or expired) API keys so key listings stay tidy.
 - **Usage metrics (opt-in)** — a per-tenant, append-only event log (`access` / `verify` /
-  `cleanup`) with configurable retention, plus live stale/expired gauges, surfaced on an
+  `cleanup`) with configurable retention, plus live flagged/archived gauges, surfaced on an
   admin dashboard. Off per tenant by default (`metrics_enabled`); the aggregation is
   Prometheus-shaped for a later `/metrics` endpoint. See [Usage metrics](#usage-metrics).
 - **Web console + MCP admin tools** — a full web console at `/ui`: browse and edit
@@ -118,7 +118,7 @@ engram-mcp's stated non-goals — *no auth, not multi-tenant, no cross-PC sync* 
 memory-system's core thesis: a governed, multi-tenant server with a shared pool and a
 single authorization decision point. And unlike an LLM-rewrite store, memory-system keeps a
 **faithful-custody** contract: it stores and returns *your* words, and every governance
-decision (who may read, is it stale, is it a duplicate) is deterministic and auditable — no
+decision (who may read, is it a duplicate) is deterministic and auditable — no
 model paraphrases your notes on the way in.
 
 ## Retrieval quality
@@ -267,9 +267,8 @@ stored value always wins over the env default — see
 | `MEMORY_MMR_LAMBDA` | `0.5` | **seed** — MMR diversity re-rank lambda for hybrid search; range `(0, 1]`. `0.5` is the LongMemEval-tuned optimum; `1.0` disables (pure relevance). |
 | `MEMORY_CANDIDATE_POOL` | `20` | **seed** — per-list SQL `LIMIT` each of the semantic and lexical candidate lists draws before fusion; range `[1, 1000]`. |
 | `MEMORY_SNIPPET_CHARS` | `400` | **seed** — match-centered window size (chars) returned when `search_memory` is called with `snippet: true`; must be `> 0`. Approximate on the low end (`ts_headline` windows by words). |
-| `MEMORY_STALENESS_PENALTY` | `0.2` | **seed** — down-weights stale docs in hybrid ranking; range `[0, 1]` (`0` = off). A doc verified past its `doc_type` staleness threshold ranks lower, down to `1-penalty` at 2× the threshold. Re-ranks only; never deletes. |
 | `MEMORY_HISTORY_RETENTION_DAYS` | `90` | **seed** — mutation-history prune horizon (only matters when the history toggle is on); `>= 0`, where `0` = never prune (keep full history). |
-| `MEMORY_DEFAULT_OPTS` | *(safe bundle)* | **seed** — per-tenant toggle defaults, applied at **tenant-create time only** (existing tenants keep their settings). The built-in default is the safe bundle `staleness=hard,duplicate_guard=true,cleanup_scan_enabled=true`; override to loosen, e.g. `staleness=off,duplicate_guard=false,cleanup_scan_enabled=false`. See [`docs/administering.md`](docs/administering.md#defaults-for-new-tenants). |
+| `MEMORY_DEFAULT_OPTS` | *(safe bundle)* | **seed** — per-tenant toggle defaults, applied at **tenant-create time only** (existing tenants keep their settings). The built-in default is the safe bundle `duplicate_guard=true,cleanup_scan_enabled=true`; override to loosen, e.g. `duplicate_guard=false,cleanup_scan_enabled=false`. Unknown keys fail startup. See [`docs/administering.md`](docs/administering.md#defaults-for-new-tenants). |
 | `MEMORY_SELF_SERVICE_POLICY` | `open` | **seed** — global default for the self-service gate (`open` \| `admin_only`) over per-tenant settings editing and API-key creation. `open` lets a tenant's manager/owner self-serve; `admin_only` raises both to system-admin. A per-tenant override (set by an admin) takes precedence. |
 | `AUTHLET_MASTER_KEY` | *(unset)* | 32-byte hex key encrypting OAuth signing material at rest. |
 | `MEMORY_MCP_GOOGLE_CLIENT_ID` | *(unset)* | OAuth opt-in (set **with** the secret). |
@@ -408,11 +407,11 @@ on `PATCH /tenants/{id}/settings` or the `update_my_tenant_settings` MCP tool. I
 self-service gate: an admin sets it for any tenant, a tenant manager only where the tenant's
 self-service policy is `open`. When on, the tenant appends to the `metric_events` log on
 each `access`, `verify`, and `cleanup` (a retention delete), pruned by the cleanup scanner
-at `metrics_retention_days` (default 90). Stale and expired counts are **live gauges**
+at `metrics_retention_days` (default 90). Flagged and archived counts are **live gauges**
 (computed COUNT queries), not events.
 
 `GET /api/admin/metrics` (admin-only; `days` and `top` query params, default 30 days / top
-10) returns a JSON summary — event counts over the window, the stale/expired gauges, and the
+10) returns a JSON summary — event counts over the window, the flagged/archived gauges, and the
 top-accessed documents — rendered on the admin **Metrics** dashboard page. The aggregation
 is Prometheus-shaped (counters keyed tenant × doc_type × event_type, gauges tenant ×
 doc_type); a `/metrics` exposition endpoint over the same series is planned, not yet shipped.
@@ -538,8 +537,8 @@ Honest about what it is and isn't:
 - **History is an audit trail, not rollback.** Mutation history is append-only, shared-tenant,
   and toggle-gated; `update_section` overwrites — there is no per-edit version restore.
 - **Knowledge is never auto-deleted.** Only perishable doc_types (journal, handoff) expire.
-  Mutation history is off until an operator enables it; the duplicate guard, staleness
-  signal, and usage metrics are per-tenant opt-in.
+  Mutation history is off until an operator enables it; the duplicate guard
+  and usage metrics are per-tenant opt-in.
 - **Retention deletes are irreversible.** The sweep hard-deletes perishables — no
   recoverable archive tier. Non-prunable doc_types, per-doc pins, a doc_type's
   `expiration_age_days=0`, and the `lint_memory` dry-run are the safety net, and a

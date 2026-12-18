@@ -20,7 +20,7 @@ All application code lives under `internal/`. The single entry point is in `cmd/
 | `internal/database` | Postgres connection, pool, migrations, `pgvector` setup and indexes. |
 | `internal/repository` | GORM data-access layer (documents, sections, tenants, keys, cleanup, overrides). Owns the hybrid-search SQL. |
 | `internal/models` | GORM row types. |
-| `internal/service` | Business logic (`MemoryService`): embedding orchestration, store/search/update, duplicate guard, staleness application, authorization calls. |
+| `internal/service` | Business logic (`MemoryService`): embedding orchestration, store/search/update, duplicate guard, verification flags, authorization calls. |
 | `internal/mcp` | MCP tool surface and the Streamable-HTTP transport. |
 | `internal/authz` | Zanzibar-style relationship-based authorization engine — the single decision point. |
 | `internal/authzseed` | Seed/backfill helpers for authz relation tuples and bootstrap admins. |
@@ -30,7 +30,7 @@ All application code lives under `internal/`. The single entry point is in `cmd/
 | `internal/middleware` | CORS, request-size limit, rate limiting, security headers, and the auth-routing chain. |
 | `internal/server` | HTTP handler assembly and the embedded web UI. |
 | `internal/cleanup` | Periodic scanner: near-duplicate detection, the dead-key sweep, and the outbound webhook notifier. |
-| `internal/staleness` | Per-`doc_type` staleness thresholds and the recall-time staleness signal. |
+| `internal/staleness` | Per-`doc_type` policy store (expiration age and other doc-type rules). |
 | `internal/globalconfig` | Cached accessor over the DB-backed global `instance_config` (seeded from env, invalidated on admin write). |
 
 ## Data model and storage
@@ -78,8 +78,7 @@ All data is **tenant-scoped**. Authorization tuples for the relationship graph l
    ordered by cosine distance are fused with lexical candidates ranked by
    `ts_rank(tsv, plainto_tsquery(...))`.
 4. Each result is annotated with its **owning tenant** (id, name, type) and
-   filtered according to *that tenant's* staleness mode (unless the caller forces
-   a read), then returned.
+   its `needs_verification` flag, then returned.
 
 ### Read scope (aggregated reads)
 
@@ -100,8 +99,8 @@ a broad search. The repository filters strictly on this resolved set, so no
 document outside it is ever returned.
 
 Every returned item is labeled with its **owning tenant** (id, name, type) so a
-client can group or color results by tenant, and staleness is applied using each
-result's *own* tenant settings rather than one global mode.
+client can group or color results by tenant, and each result carries its own
+verification flag.
 
 A read may be narrowed to one tenant with an optional **`tenant_id` filter**. The
 filter applies only when that tenant is inside the readable set; naming a tenant
@@ -209,20 +208,21 @@ path succeeds writes the `Subject`, and the MCP transport then calls `Engine.Che
 
 Two packages implement lifecycle management:
 
-- `internal/staleness` tracks per-`doc_type` staleness thresholds and a per-tenant
-  staleness **mode**, applied only as a **recall-time signal**: `off` (none), `advisory`
-  (stale results are surfaced with a warning but usable), or `hard` (stale content is
-  withheld unless the caller forces the read). The signal never deletes.
+- `internal/staleness` holds the per-`doc_type` policy store (expiration age and the other
+  doc-type rules). A section's `needs_verification` flag is a recall-time warning that
+  never withholds or deletes.
 - `internal/cleanup` runs a periodic scanner. Per tenant it performs near-duplicate
   detection, enqueuing candidates into a `cleanup_queue` for review. A companion sweep
   hard-deletes long-dead (revoked or expired) API keys. On each completed scan an optional
   notifier POSTs a JSON summary to the configured `webhook_url` (empty disables).
 
-There is **no automated time-based retention**. The aged-knowledge sweep (the staleness
-archive→hard-delete path) and the access-recency eviction have been removed. Knowledge
-retirement is **agent-driven**: supersede an entry (a `supersedes` edge auto-archives its
-target), update it in place, or delete it. The `archived` state and supersede-driven
-archival are kept; only the timers that used to set archival are gone.
+The only automated time-based deletion is the **retention sweep**
+(`retention_sweep_enabled`, on by default). It hard-deletes unpinned documents of
+`prunable` (perishable) doc_types, such as journal and handoff, once their age from
+creation exceeds the doc_type's `expiration_age_days`. Knowledge doc_types are never
+auto-deleted. Everything else is **agent-driven**: supersede an entry (a `supersedes`
+edge auto-archives its target), update it in place, or delete it. The `archived` state
+and supersede-driven archival are kept.
 
 ## Configuration
 
@@ -247,7 +247,7 @@ Key variables:
 | `CLEANUP_ENABLED`, `CLEANUP_INTERVAL_HOURS` | Enable and schedule the cleanup scanner (seed). |
 | `MAX_REQUEST_BYTES`, `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` | Request-size and rate limits (seed). |
 | `RATE_LIMIT_TRUSTED_PROXY_DEPTH` | Trusted reverse-proxy/CDN hop count for spoof-safe rate-limit client-IP keying; `0` (default) ignores `X-Forwarded-For` and keys on `RemoteAddr`. Behind a proxy/CDN it MUST be set to the real hop count, or every client shares one token bucket (their common source is the proxy's `RemoteAddr`). |
-| `MEMORY_DEFAULT_OPTS` | Default per-tenant toggles (staleness mode, duplicate guard, cleanup scan). |
+| `MEMORY_DEFAULT_OPTS` | Default per-tenant toggles (duplicate guard, cleanup scan). |
 | `PUBLIC_BASE_URL` | Public origin of the deployment; used to derive OAuth issuer, audience, and redirect URIs. |
 | `AUTHLET_MASTER_KEY` | 32-byte hex key that seals OAuth signing keys at rest. |
 | `MEMORY_MCP_GOOGLE_CLIENT_ID`, `MEMORY_MCP_GOOGLE_CLIENT_SECRET` | Upstream OAuth client credentials. Setting **both** enables the OAuth/authlet path; setting neither leaves `/mcp` API-key-only. |
