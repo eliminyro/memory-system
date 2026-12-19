@@ -18,8 +18,8 @@ const (
 type CleanupQueue struct {
 	ID             uuid.UUID  `gorm:"type:uuid;primaryKey;default:gen_random_uuid()" json:"id"`
 	TenantID       uuid.UUID  `gorm:"type:uuid;not null;index:idx_cleanup_pending,priority:1" json:"tenant_id"`
-	DocAID         uuid.UUID  `gorm:"type:uuid;not null" json:"doc_a_id"`
-	DocBID         uuid.UUID  `gorm:"type:uuid;not null" json:"doc_b_id"`
+	DocAID         uuid.UUID  `gorm:"type:uuid;not null;index:idx_cleanup_doc_a" json:"doc_a_id"`
+	DocBID         uuid.UUID  `gorm:"type:uuid;not null;index:idx_cleanup_doc_b" json:"doc_b_id"`
 	Similarity     float64    `gorm:"not null" json:"similarity"`
 	DetectedAt     time.Time  `gorm:"not null;default:NOW()" json:"detected_at"`
 	ResolvedAt     *time.Time `gorm:"index:idx_cleanup_pending,priority:2" json:"resolved_at,omitempty"`
