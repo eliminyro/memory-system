@@ -32,33 +32,6 @@ func TestSeedTuple_FailureSurfacesOnlyInTransaction(t *testing.T) {
 	require.NoError(t, (&MemoryService{authz: store}).seedTuple(context.Background(), tup))
 }
 
-// Deleting in the caller's own tenant needs the manager floor like a
-// cross-tenant delete does; plain writes keep the member floor.
-func TestResolveWriteScope_HomeTenantFloor(t *testing.T) {
-	tid := uuid.New()
-	store := authz.NewMemoryStore()
-	svc := &MemoryService{authz: store, authzEngine: authz.NewEngine(store)}
-	ctx := context.Background()
-	require.NoError(t, store.Write(ctx, authzseed.TenantMember(tid, "member")))
-	require.NoError(t, store.Write(ctx, authzseed.TenantMember(tid, "mgr")))
-	require.NoError(t, store.Write(ctx, authzseed.TenantManager(tid, "mgr")))
-
-	as := func(subj string) context.Context {
-		return auth.WithSubject(auth.WithTenantID(ctx, tid), auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
-	}
-
-	_, err := svc.resolveWriteScope(as("member"), nil, authz.RelManager)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
-
-	got, err := svc.resolveWriteScope(as("mgr"), nil, authz.RelManager)
-	require.NoError(t, err)
-	require.Equal(t, tid, got)
-
-	got, err = svc.resolveWriteScope(as("member"), nil, authz.RelMember)
-	require.NoError(t, err)
-	require.Equal(t, tid, got)
-}
-
 // The create-key subject rules that need no database: a key always belongs to a
 // user, never a svc:* principal or the wildcard; non-admins get only themselves;
 // an admin may only name a tenant member.

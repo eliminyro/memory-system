@@ -460,18 +460,15 @@ func (s *MemoryService) resolveTenant(ctx context.Context, overrideID *uuid.UUID
 
 // resolveWriteScope mirrors resolveTenant but admits a tenant_id override for a
 // caller holding floor+ on the target (grant-aware writes), not only admins.
-// The home tenant is checked against floors above member; fails closed via authorize.
+// Own-tenant callers pass here; the deletes check the manager floor against the
+// document's owning tenant after the lookup, so an unknown or unreadable id stays
+// "not found". Fails closed via authorize.
 func (s *MemoryService) resolveWriteScope(ctx context.Context, overrideID *uuid.UUID, floor string) (uuid.UUID, error) {
 	tid := auth.TenantIDFromContext(ctx)
 	if tid == uuid.Nil {
 		return uuid.Nil, fmt.Errorf("%w: missing tenant ID in context", apperr.ErrInvalidInput)
 	}
 	if overrideID == nil {
-		// Reaching the home tenant already implies membership, so only a higher
-		// floor (manager for deletes) needs a check there.
-		if floor != authz.RelMember && !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeTenant, tid.String(), floor) {
-			return uuid.Nil, fmt.Errorf("%w: %s access required on tenant %s", apperr.ErrInvalidInput, floor, tid)
-		}
 		return tid, nil
 	}
 	if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeTenant, overrideID.String(), floor) {
@@ -1976,7 +1973,7 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 		}
 		// The fetch spans the common pool too, so a foreign (non-tid) doc still
 		// needs manager+ on its OWNING tenant — never a mere member/editor.
-		if doc.TenantID != tid && !s.CanManageTenant(ctx, doc.TenantID) {
+		if !s.CanManageTenant(ctx, doc.TenantID) {
 			return fmt.Errorf("%w: manager grant required to delete document", apperr.ErrInvalidInput)
 		}
 
@@ -2026,8 +2023,7 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 // same-path home-tenant doc instead. Here the doc is located across the caller's
 // read scope, and a doc outside the caller's home tenant requires document#editor.
 func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, overrideID *uuid.UUID) error {
-	tid, err := s.resolveWriteScope(ctx, overrideID, authz.RelManager)
-	if err != nil {
+	if _, err := s.resolveWriteScope(ctx, overrideID, authz.RelManager); err != nil {
 		return err
 	}
 	scope, err := s.readScope(ctx, overrideID)
@@ -2043,7 +2039,7 @@ func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, ov
 	}
 	// The read scope spans other readable tenants, so a foreign (non-tid) doc
 	// still needs manager+ on its OWNING tenant — never a mere member/editor.
-	if doc.TenantID != tid && !s.CanManageTenant(ctx, doc.TenantID) {
+	if !s.CanManageTenant(ctx, doc.TenantID) {
 		return fmt.Errorf("%w: manager grant required to delete document %s", apperr.ErrInvalidInput, id)
 	}
 
@@ -2104,10 +2100,14 @@ func (s *MemoryService) DeleteSection(ctx context.Context, sectionID uuid.UUID, 
 		return fmt.Errorf("get section: %w", err)
 	}
 
-	// The fetch spans the common pool too, so a foreign (non-tid) section still
-	// needs manager+ on its doc's OWNING tenant — never a mere member/editor.
-	if section.Document != nil && section.Document.TenantID != tid &&
-		!s.CanManageTenant(ctx, section.Document.TenantID) {
+	// Manager+ on the doc's OWNING tenant (home or foreign, the fetch spans the
+	// common pool too) — never a mere member/editor. Checked after the lookup so an
+	// unknown id stays "not found".
+	owner := tid
+	if section.Document != nil {
+		owner = section.Document.TenantID
+	}
+	if !s.CanManageTenant(ctx, owner) {
 		return fmt.Errorf("%w: manager grant required to delete section", apperr.ErrInvalidInput)
 	}
 

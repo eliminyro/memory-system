@@ -192,16 +192,14 @@ func TestBootstrapAdmins_SeedsConfiguredSkipsUnknown(t *testing.T) {
 	if !after[tu.ID.String()] {
 		t.Fatalf("expected system admin for %s (subject %s)", adminEmail, tu.ID)
 	}
-	// The admin tenant's service principal was also granted system admin, so
-	// operator API keys (svc:<tenant>) keep the admin tool surface.
-	svc := authz.ServicePrincipalID(tid.String())
-	if !after[svc] {
-		t.Fatalf("expected system admin for admin tenant svc principal %s", svc)
+	// The tenant's service principal is no longer granted system admin.
+	if svc := authz.ServicePrincipalID(tid.String()); after[svc] {
+		t.Fatalf("svc principal %s must not be a system admin", svc)
 	}
-	// Two new subjects were added: the configured admin's tenant_user id and its
-	// tenant service principal. ghost@x (no tenant_user) was skipped.
-	if len(after) != len(before)+2 {
-		t.Fatalf("expected exactly 2 new system admins (human + svc; ghost skipped), before=%d after=%d", len(before), len(after))
+	// Exactly one new subject: the configured admin's tenant_user id. ghost@x (no
+	// tenant_user) was skipped.
+	if len(after) != len(before)+1 {
+		t.Fatalf("expected exactly 1 new system admin (ghost skipped), before=%d after=%d", len(before), len(after))
 	}
 
 	// Idempotent: a second run adds nothing.
