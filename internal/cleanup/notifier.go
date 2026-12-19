@@ -34,10 +34,23 @@ type scanSummary struct {
 	PairsSkipped   int       `json:"pairs_skipped"`
 	Errors         int       `json:"errors"`
 	HistoryPruned  int       `json:"history_pruned"`
+	MetricsPruned  int       `json:"metrics_pruned"`
+	DocsEvicted    int       `json:"docs_evicted"`
+	DocsArchived   int       `json:"docs_archived"`
 }
 
-// SendScanSummary POSTs a JSON summary of one sweep; a no-op when no URL is set.
+// didWork reports whether the cycle changed anything or hit an error. Pairs that
+// were found but already enqueued do not count: they repeat every cycle.
+func (s ScanStats) didWork() bool {
+	return s.PairsInserted+s.HistoryPruned+s.MetricsPruned+s.DocsEvicted+s.DocsArchived+s.Errors > 0
+}
+
+// SendScanSummary POSTs a JSON summary of one sweep; a no-op when no URL is set
+// or the cycle did nothing.
 func (n *Notifier) SendScanSummary(ctx context.Context, stats ScanStats) error {
+	if !stats.didWork() {
+		return nil
+	}
 	target := n.gc.WebhookURL()
 	if target == "" {
 		return nil
@@ -51,6 +64,9 @@ func (n *Notifier) SendScanSummary(ctx context.Context, stats ScanStats) error {
 		PairsSkipped:   stats.PairsSkipped,
 		Errors:         stats.Errors,
 		HistoryPruned:  stats.HistoryPruned,
+		MetricsPruned:  stats.MetricsPruned,
+		DocsEvicted:    stats.DocsEvicted,
+		DocsArchived:   stats.DocsArchived,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal webhook payload: %w", err)

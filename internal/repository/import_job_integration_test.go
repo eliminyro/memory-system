@@ -68,12 +68,12 @@ func TestImportJobRepository_ClaimAndSweep(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, c3)
 
-	// Backdate both running rows past the stale threshold so the sweep — which now
+	// Backdate both running rows' heartbeat past the stale threshold so the sweep — which now
 	// reclaims only genuinely orphaned jobs (F3), never a live peer's fresh claim —
 	// treats them as interrupted.
 	require.NoError(t, db.Exec(
-		"UPDATE import_jobs SET updated_at = ? WHERE id IN (?, ?)",
-		time.Now().Add(-2*time.Hour), j1.ID, j2.ID,
+		"UPDATE import_jobs SET updated_at = ?, heartbeat_at = ? WHERE id IN (?, ?)",
+		time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour), j1.ID, j2.ID,
 	).Error)
 
 	// SweepRunningToFailed flips both stale running jobs to failed (interrupted).
@@ -133,11 +133,11 @@ func TestImportJobRepository_TerminalNotOverwritten(t *testing.T) {
 	require.NotNil(t, claimed)
 	require.Equal(t, job.ID, claimed.ID)
 
-	// Backdate the running row past the stale threshold so the startup sweep (F3)
+	// Backdate the running row's heartbeat past the stale threshold so the startup sweep (F3)
 	// reclaims it — simulating a genuinely orphaned job from a crashed process.
 	require.NoError(t, db.Exec(
-		"UPDATE import_jobs SET updated_at = ? WHERE id = ?",
-		time.Now().Add(-2*time.Hour), job.ID,
+		"UPDATE import_jobs SET updated_at = ?, heartbeat_at = ? WHERE id = ?",
+		time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour), job.ID,
 	).Error)
 
 	// A peer replica's startup sweep reclaims the stale running row as failed.

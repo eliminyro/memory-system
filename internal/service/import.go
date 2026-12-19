@@ -47,6 +47,9 @@ func (s *MemoryService) ImportDocuments(ctx context.Context, tenantID uuid.UUID,
 	ctx = auth.WithTenantID(ctx, tenantID)
 
 	err := src(func(path string, content []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err // stop early so a nil error means every document was attempted
+		}
 		category, subcategory, slug := parseImportPath(path)
 		if category == "" || slug == "" {
 			slog.Default().Warn("skipping unparseable path", "path", path)

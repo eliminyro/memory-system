@@ -188,6 +188,8 @@ type MemoryService struct {
 	thresholds *staleness.PolicyStore
 	overrides  *repository.OverrideLogRepository
 	cleanup    *repository.CleanupQueueRepository
+	// bg runs best-effort side effects; nil runs them inline. Drained by Shutdown.
+	bg *backgroundRunner
 	// edges backs the typed doc-to-doc edge overlay; nil (offline CLI / tests)
 	// disables the edge methods. Wired only in the MCP server via WithEdgeRepository.
 	edges *repository.EdgeRepository
@@ -364,6 +366,7 @@ func NewMemoryService(
 		engine = authz.NewEngine(authzStore)
 	}
 	s := &MemoryService{
+		bg:                newBackgroundRunner(bgWorkers, bgQueueSize),
 		db:                db,
 		docs:              docs,
 		sections:          sections,
@@ -945,10 +948,9 @@ func (s *MemoryService) Search(ctx context.Context, query string, category, subc
 	if snippet {
 		s.applySnippets(ctx, results, query, scope, guest...)
 	}
-	// Async, best-effort serve-bump (D2) + access metric emit for opted-in tenants:
-	// both off the request ctx, never blocking or failing the search (bounded inside).
+	// Access metric events for opted-in tenants, off the request path.
 	if len(results) > 0 {
-		s.bumpAndRecord(ctx, distinctResultDocIDs(results), accessEvents(results))
+		s.recordEvents(ctx, accessEvents(results))
 	}
 	return results, nil
 }
@@ -1001,33 +1003,13 @@ func archivesInDays(pol models.EffectivePolicy, flaggedAt time.Time) *int {
 	return &d
 }
 
-// bumpAccessed fires a best-effort, day-guarded access-recency bump for docIDs on
-// a detached, deadline-bounded context so it never blocks the request, outlives it
-// unbounded, or fails the caller. TouchAccessed's day guard caps it to 1 write/day.
-func (s *MemoryService) bumpAccessed(ctx context.Context, docIDs ...uuid.UUID) {
-	s.bumpAndRecord(ctx, docIDs, nil)
-}
-
-// bumpAndRecord runs the serve-bump and, for opted-in tenants, appends the given
-// metric events — both inside one detached, deadline-bounded, panic-guarded
-// goroutine so a slow or failing write never blocks or breaks the caller.
-func (s *MemoryService) bumpAndRecord(ctx context.Context, docIDs []uuid.UUID, events []models.MetricEvent) {
-	bump := s.docs != nil && len(docIDs) > 0
-	if !bump && len(events) == 0 {
+// recordEvents appends the given metric events for opted-in tenants on the
+// bounded background queue, so a slow write never blocks or fails the caller.
+func (s *MemoryService) recordEvents(ctx context.Context, events []models.MetricEvent) {
+	if s.metrics == nil || len(events) == 0 {
 		return
 	}
-	detached := context.WithoutCancel(ctx)
-	go func() {
-		defer panicguard.Recover(nil, "access-recency bump")
-		bumpCtx, cancel := context.WithTimeout(detached, 5*time.Second)
-		defer cancel()
-		if bump {
-			if err := s.docs.TouchAccessed(bumpCtx, docIDs); err != nil {
-				slog.Default().Warn("access-recency bump failed", "error", err)
-			}
-		}
-		s.recordMetricEvents(bumpCtx, events)
-	}()
+	s.background(ctx, func(c context.Context) { s.recordMetricEvents(c, events) })
 }
 
 // recordMetricEvents appends events for tenants with metrics_enabled, best-effort:
@@ -1076,21 +1058,6 @@ func distinctEventTenants(events []models.MetricEvent) []uuid.UUID {
 		}
 		seen[events[i].TenantID] = struct{}{}
 		ids = append(ids, events[i].TenantID)
-	}
-	return ids
-}
-
-// distinctResultDocIDs collects the unique owning document IDs of search results,
-// preserving first-seen order, for the access-recency serve-bump.
-func distinctResultDocIDs(results []repository.SearchResult) []uuid.UUID {
-	seen := make(map[uuid.UUID]struct{}, len(results))
-	ids := make([]uuid.UUID, 0, len(results))
-	for _, r := range results {
-		if _, ok := seen[r.DocumentID]; ok {
-			continue
-		}
-		seen[r.DocumentID] = struct{}{}
-		ids = append(ids, r.DocumentID)
 	}
 	return ids
 }
@@ -1172,8 +1139,6 @@ func (s *MemoryService) GetDocument(ctx context.Context, category string, subcat
 			Reason:       reason,
 		})
 	}
-	// A read is a liveness signal: keep the doc off the access-cold path.
-	s.bumpAccessed(ctx, doc.ID)
 	s.attachEdges(ctx, &view, doc.ID, scope)
 	// Siblings live in the owning tenant: skip for guest docs outside the caller's scope.
 	if slices.Contains(scope, doc.TenantID) {
@@ -1221,8 +1186,6 @@ func (s *MemoryService) GetDocumentByID(ctx context.Context, id uuid.UUID, force
 			Reason:       reason,
 		})
 	}
-	// A read is a liveness signal: keep the doc off the access-cold path.
-	s.bumpAccessed(ctx, doc.ID)
 	s.attachEdges(ctx, &view, doc.ID, scope)
 	// Siblings live in the owning tenant: skip for guest docs outside the caller's scope.
 	if slices.Contains(scope, doc.TenantID) {
@@ -1302,8 +1265,7 @@ func (s *MemoryService) MarkVerified(ctx context.Context, sectionID uuid.UUID, o
 		OverrideType: models.OverrideTypeVerification,
 		Reason:       "section verified",
 	})
-	// Verifying is a liveness signal: keep the doc off the access-cold path, and
-	// record a best-effort verify event for opted-in tenants (detached goroutine).
+	// Best-effort verify event for opted-in tenants, on the background queue.
 	s.recordVerify(ctx, tid, section.DocumentID)
 	// Re-verifying clears this section's needs-verification flag and revives the
 	// document if it had been archived, returning it to the hot pool.
@@ -1324,21 +1286,14 @@ func (s *MemoryService) reviveDocument(ctx context.Context, docID uuid.UUID) {
 	}
 }
 
-// recordVerify bumps the verified doc's access-recency and, for an opted-in tenant,
-// appends a verify event — all in one detached goroutine, gated before the doc_type
-// lookup so a non-metrics verify pays nothing on its critical path.
+// recordVerify appends a verify event for an opted-in tenant on the background
+// queue, gated before the doc_type lookup so a non-metrics verify pays nothing.
 func (s *MemoryService) recordVerify(ctx context.Context, tenantID, docID uuid.UUID) {
-	detached := context.WithoutCancel(ctx)
-	go func() {
-		defer panicguard.Recover(nil, "verify record")
-		c, cancel := context.WithTimeout(detached, 5*time.Second)
-		defer cancel()
-		if s.docs != nil {
-			if err := s.docs.TouchAccessed(c, []uuid.UUID{docID}); err != nil {
-				slog.Default().Warn("access-recency bump failed", "error", err)
-			}
-		}
-		if s.metrics == nil || s.docs == nil || !s.metricsEnabledTenants(c, []uuid.UUID{tenantID})[tenantID] {
+	if s.metrics == nil || s.docs == nil {
+		return
+	}
+	s.background(ctx, func(c context.Context) {
+		if !s.metricsEnabledTenants(c, []uuid.UUID{tenantID})[tenantID] {
 			return
 		}
 		doc, err := s.docs.GetByID(c, []uuid.UUID{tenantID}, docID)
@@ -1349,30 +1304,27 @@ func (s *MemoryService) recordVerify(ctx context.Context, tenantID, docID uuid.U
 		if err := s.metrics.Append(c, &models.MetricEvent{EventType: models.MetricEventVerify, TenantID: tenantID, DocID: &id, DocType: doc.DocType}); err != nil {
 			slog.Default().Warn("metric event append failed", "event_type", models.MetricEventVerify, "error", err)
 		}
-	}()
+	})
 }
 
 // flagDependents needs-verification-flags all sections of every document that
-// depends_on targetID, naming targetPath as the reason — a best-effort system
-// side-effect (detached, deadline-bounded, panic-guarded) that never blocks the edit.
+// depends_on targetID, naming targetPath as the reason. It runs inline, never on the
+// droppable queue: a lost flag would hide a stale dependent. Errors are only logged.
 func (s *MemoryService) flagDependents(ctx context.Context, targetID uuid.UUID, targetPath string, ownerTID uuid.UUID) {
 	if s.edges == nil || s.sections == nil {
 		return
 	}
-	detached := context.WithoutCancel(ctx)
-	go func() {
-		defer panicguard.Recover(nil, "depends_on propagation")
-		c, cancel := context.WithTimeout(detached, 5*time.Second)
-		defer cancel()
-		dependents, err := s.edges.ListIncomingByType(c, targetID, models.EdgeDependsOn, []uuid.UUID{ownerTID})
-		if err != nil {
-			slog.Default().Warn("depends_on lookup failed", "error", err)
-			return
-		}
-		if err := s.sections.FlagSectionsByDoc(c, dependents, targetPath, time.Now()); err != nil {
-			slog.Default().Warn("section flag failed", "error", err)
-		}
-	}()
+	defer panicguard.Recover(nil, "depends_on propagation")
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), bgTaskTimeout)
+	defer cancel()
+	dependents, err := s.edges.ListIncomingByType(c, targetID, models.EdgeDependsOn, []uuid.UUID{ownerTID})
+	if err != nil {
+		slog.Default().Warn("depends_on lookup failed", "error", err)
+		return
+	}
+	if err := s.sections.FlagSectionsByDoc(c, dependents, targetPath, time.Now()); err != nil {
+		slog.Default().Warn("section flag failed", "error", err)
+	}
 }
 
 // clearSectionFlag clears a section's needs-verification flag after a re-verify.
@@ -1425,7 +1377,7 @@ type StoreResult struct {
 // trips and force is false, no write happens and the result carries candidates.
 // pin distinguishes unset (nil, keep current on upsert / default false on
 // create) from an explicit true/false. It sets documents.pinned, which exempts
-// the doc from access-recency eviction (D4).
+// the doc from eviction.
 // StoreDocument stores or updates a whole document (no scope override).
 func (s *MemoryService) StoreDocument(
 	ctx context.Context,
@@ -1527,20 +1479,16 @@ func (s *MemoryService) StoreDocumentScoped(
 		}
 	}
 
-	// A write stamps last_accessed_at on create and upsert so access-retention
-	// never evicts a just-updated doc.
-	now := time.Now()
 	doc := &models.Document{
-		TenantID:       tid,
-		Category:       category,
-		Subcategory:    subcategory,
-		Slug:           slug,
-		Title:          title,
-		DocType:        docType,
-		ContentHash:    contentHash,
-		Pinned:         pin != nil && *pin,
-		LastAccessedAt: &now,
-		Scope:          scope,
+		TenantID:    tid,
+		Category:    category,
+		Subcategory: subcategory,
+		Slug:        slug,
+		Title:       title,
+		DocType:     docType,
+		ContentHash: contentHash,
+		Pinned:      pin != nil && *pin,
+		Scope:       scope,
 	}
 
 	recordHistory := s.historyEnabledFor(ctx, tid)
@@ -1571,7 +1519,6 @@ func (s *MemoryService) StoreDocumentScoped(
 			// deliberately absent — an admin override outranks the inferred type.
 			existing.Title = doc.Title
 			existing.ContentHash = doc.ContentHash
-			existing.LastAccessedAt = doc.LastAccessedAt
 			if pin != nil {
 				existing.Pinned = *pin
 			}
@@ -1892,8 +1839,6 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 		s.flagDependents(ctx, section.DocumentID, docPath, ownerTID)
 	}
 
-	// Updating is a liveness signal: keep the doc off the access-cold path.
-	s.bumpAccessed(ctx, section.DocumentID)
 	return section, nil
 }
 
@@ -1959,8 +1904,6 @@ func (s *MemoryService) UpdateDocumentTitle(ctx context.Context, docID uuid.UUID
 			Before:       beforeSnap,
 		})
 	}
-	// Updating is a liveness signal: keep the doc off the access-cold path.
-	s.bumpAccessed(ctx, doc.ID)
 	return doc, nil
 }
 

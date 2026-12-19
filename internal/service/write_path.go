@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/pgvector/pgvector-go"
@@ -53,7 +52,6 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 		mode = models.WriteModeAppendOnly
 	}
 
-	now := time.Now()
 	recordHistory := s.historyEnabledFor(ctx, tid)
 	var overwriteBefore *string
 	var finalSections []models.Section
@@ -64,7 +62,7 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 		txSections := repository.NewSectionRepository(tx)
 		doc = &models.Document{
 			TenantID: tid, Category: category, Subcategory: subcategory, Slug: slug,
-			Title: slug, DocType: docType, ContentHash: hashContent(content), LastAccessedAt: &now,
+			Title: slug, DocType: docType, ContentHash: hashContent(content),
 		}
 		existing, wasCreated, err := lockOrCreateDocument(ctx, txDocs, doc)
 		if err != nil {
@@ -82,7 +80,6 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 			doc.Sections = nil
 			// Stamp the columns this write is for. Saving the struct would write
 			// back every column, reverting a concurrent writer's title or scope.
-			doc.LastAccessedAt = &now
 			if err := txDocs.TouchWritten(ctx, tid, doc.ID); err != nil {
 				return fmt.Errorf("touch document: %w", err)
 			}

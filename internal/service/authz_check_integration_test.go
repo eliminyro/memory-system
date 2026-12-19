@@ -5,6 +5,7 @@ package service_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -69,6 +70,11 @@ func newAuthzFixture(t *testing.T) *authzFixture {
 		service.WithEdgeRepository(repository.NewEdgeRepository(db)),
 	)
 
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = svc.Shutdown(ctx)
+	})
 	f := &authzFixture{db: db, store: store, svc: svc}
 
 	// Ensure the bootstrap/common tenant exists (resolveTenant override to it

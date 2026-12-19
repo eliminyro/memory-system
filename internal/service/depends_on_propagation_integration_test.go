@@ -3,6 +3,7 @@
 package service_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -93,4 +94,28 @@ func TestDependsOn_ContentChangeFlagsDependent(t *testing.T) {
 		}
 		return at != nil
 	}, 500*time.Millisecond, 50*time.Millisecond, "no-op / verify-only touches never flag the dependent")
+}
+
+// Dependent flagging is a correctness signal and must not ride the droppable
+// queue. With the queue stopped (every best-effort task dropped), a content change
+// to the target still flags the dependent.
+func TestDependsOn_FlagSurvivesStoppedBackgroundQueue(t *testing.T) {
+	f := newAuthzFixture(t)
+	ctx := ctxFor(f.tenantA, f.subjA)
+
+	dep, _ := f.storeDoc(t, ctx, nil)
+	tgt, tgtSec := f.storeDoc(t, ctx, nil)
+	_, err := f.svc.CreateEdge(ctx, dep, tgt, models.EdgeDependsOn, nil)
+	require.NoError(t, err)
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, f.svc.Shutdown(stopCtx))
+
+	body := "changed while the queue is stopped"
+	_, err = f.svc.UpdateSection(ctx, tgtSec, &body, nil, false, nil)
+	require.NoError(t, err)
+
+	at, _ := docReview(t, f, dep)
+	require.NotNil(t, at, "dependent must be flagged even though the background queue dropped everything")
 }
