@@ -14,6 +14,7 @@ import (
 
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/panicguard"
+	"github.com/eliminyro/memory-system/internal/periodic"
 	"github.com/eliminyro/memory-system/internal/repository"
 )
 
@@ -64,6 +65,28 @@ type Scanner struct {
 	// runMu serialises RunOnce so an overlapping ticker fire can't cause
 	// concurrent upserts (which, absent a partial unique index, duplicate rows).
 	runMu sync.Mutex
+
+	wg      sync.WaitGroup
+	changed <-chan struct{}
+}
+
+// SetConfigChanged makes the loop re-read the interval when ch signals, so a
+// changed cleanup_interval_hours applies at once. Call before Start.
+func (s *Scanner) SetConfigChanged(ch <-chan struct{}) { s.changed = ch }
+
+// Wait blocks until the scan loop has exited (after ctx cancel) or ctx expires.
+func (s *Scanner) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // NewScanner constructs the scanner. gc supplies the live windows, interval, and
@@ -260,11 +283,12 @@ func (s *Scanner) emitCleanupEvents(ctx context.Context, tenant models.Tenant, d
 	}
 }
 
-// Start launches the scan loop until ctx is cancelled. Each cycle reads
-// cleanup_enabled and cleanup_interval_hours live from the accessor, so a change
-// applies at the next fire (next-cycle, not instant). The first sweep fires now.
+// Start launches the scan loop until ctx is cancelled. The interval is read live,
+// and a config change resets the timer to the new interval. The first sweep fires now.
 func (s *Scanner) Start(ctx context.Context) {
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		// Recover per sweep so one panicking scan logs + the loop continues,
 		// rather than the whole goroutine (and the scan cadence) dying.
 		tick := func() {
@@ -274,23 +298,17 @@ func (s *Scanner) Start(ctx context.Context) {
 			}
 			s.runAndLog(ctx)
 		}
-		tick() // migrations already ran synchronously, so no startup delay
-
-		for {
-			interval := time.Duration(s.gc.CleanupIntervalHours()) * time.Hour
-			if interval <= 0 {
-				interval = 24 * time.Hour
-			}
-			t := time.NewTimer(interval)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-t.C:
-				tick()
-			}
-		}
+		// migrations already ran synchronously, so the first sweep needs no delay
+		periodic.Run(ctx, s.interval, s.changed, tick)
 	}()
+}
+
+func (s *Scanner) interval() time.Duration {
+	d := time.Duration(s.gc.CleanupIntervalHours()) * time.Hour
+	if d <= 0 {
+		d = 24 * time.Hour
+	}
+	return d
 }
 
 func (s *Scanner) runAndLog(ctx context.Context) {

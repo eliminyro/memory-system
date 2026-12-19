@@ -15,6 +15,10 @@ const (
 	ImportJobStatusFailed    = "failed"
 )
 
+// ImportJobsNotifyChannel is the LISTEN/NOTIFY channel signalled when a job is
+// queued, so an idle worker wakes without polling.
+const ImportJobsNotifyChannel = "import_jobs_queued"
+
 // ImportJob tracks an async document-import request: the uploaded archive
 // (stored as bytea, bounded by config.ImportMaxUploadBytes) plus progress
 // counters a worker updates as it extracts and ingests each document.
@@ -34,6 +38,10 @@ type ImportJob struct {
 
 	// Error carries the terminal failure reason when Status == failed.
 	Error string `json:"error,omitempty"`
+
+	// HeartbeatAt is refreshed by the worker while the job runs; the stale sweep
+	// fails a running job only when this (or updated_at, if never set) is old.
+	HeartbeatAt *time.Time `json:"-"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

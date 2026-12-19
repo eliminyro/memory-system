@@ -5,6 +5,7 @@ package globalconfig
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 
 	"github.com/eliminyro/memory-system/internal/models"
@@ -47,6 +48,9 @@ type Snapshot struct {
 type Accessor struct {
 	loader Loader
 	snap   atomic.Pointer[Snapshot]
+
+	subMu sync.Mutex
+	subs  []chan struct{}
 }
 
 // New returns an accessor seeded with a zero snapshot; call Load before reads.
@@ -62,7 +66,11 @@ func (a *Accessor) Load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	a.snap.Store(snapshotFrom(cfg))
+	next := snapshotFrom(cfg)
+	prev := a.snap.Swap(next)
+	if *prev != *next {
+		a.notify()
+	}
 	return nil
 }
 
@@ -72,8 +80,32 @@ func (a *Accessor) Reload(ctx context.Context) (*models.InstanceConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	a.snap.Store(snapshotFrom(cfg))
+	next := snapshotFrom(cfg)
+	if prev := a.snap.Swap(next); *prev != *next {
+		a.notify()
+	}
 	return cfg, nil
+}
+
+// Subscribe returns a channel that receives a signal after any Load that changed
+// the snapshot, whichever replica wrote it. Signals coalesce (buffer of one).
+func (a *Accessor) Subscribe() <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	a.subMu.Lock()
+	a.subs = append(a.subs, ch)
+	a.subMu.Unlock()
+	return ch
+}
+
+func (a *Accessor) notify() {
+	a.subMu.Lock()
+	defer a.subMu.Unlock()
+	for _, ch := range a.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // Refresh reloads the snapshot after a write (write-through invalidation).

@@ -161,14 +161,17 @@ func TestZipDocSourceLimited_SkipsEmptyEntries(t *testing.T) {
 // fakeQueue is a no-DB stand-in for the import_jobs repository, capturing the
 // worker's status transitions.
 type fakeQueue struct {
-	mu         sync.Mutex
-	pending    []*models.ImportJob
-	sweepCalls int
-	sweepN     int64
-	progress   []progressCall
-	finishes   []finishCall
-	claimErr   error
-	finishErr  error // returned by Finish after recording the call (e.g. ErrNotFound)
+	mu           sync.Mutex
+	pending      []*models.ImportJob
+	sweepCalls   int
+	sweepN       int64
+	progress     []progressCall
+	finishes     []finishCall
+	claimErr     error
+	finishErr    error // returned by Finish after recording the call (e.g. ErrNotFound)
+	heartbeats   int
+	heartbeatErr error
+	requeues     []uuid.UUID
 }
 
 type progressCall struct {
@@ -209,6 +212,20 @@ func (q *fakeQueue) Finish(ctx context.Context, id uuid.UUID, status, errMsg str
 	defer q.mu.Unlock()
 	q.finishes = append(q.finishes, finishCall{id, status, errMsg, total, imported, skipped, failed})
 	return q.finishErr
+}
+
+func (q *fakeQueue) Heartbeat(ctx context.Context, id uuid.UUID) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.heartbeats++
+	return q.heartbeatErr
+}
+
+func (q *fakeQueue) Requeue(ctx context.Context, id uuid.UUID) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.requeues = append(q.requeues, id)
+	return nil
 }
 
 func (q *fakeQueue) SweepRunningToFailed(ctx context.Context) (int64, error) {

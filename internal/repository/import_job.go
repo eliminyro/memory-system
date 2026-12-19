@@ -14,15 +14,14 @@ import (
 	"github.com/eliminyro/memory-system/internal/models"
 )
 
-// staleRunningThreshold bounds how long a job may sit in `running` before the
-// startup sweep treats it as orphaned. Kept far longer than any real import
-// (which completes in minutes) precisely so a live PEER replica's in-flight job
-// is NOT swept when THIS replica starts: under HPA scale-up / rolling deploy a
-// peer may be actively processing a freshly-claimed job whose updated_at is only
-// seconds old, and flipping it to failed would report a live, succeeding import
-// as failed. Residual: an import legitimately running past this threshold could
-// still be swept — acceptable for an extreme edge, and the job is re-runnable.
-const staleRunningThreshold = time.Hour
+// staleHeartbeatThreshold is how long a running job may go without a heartbeat
+// before the sweep treats its worker as dead. The worker beats every 30s, so a
+// live job on any replica stays well inside it however long the import runs.
+const staleHeartbeatThreshold = 5 * time.Minute
+
+// staleNoHeartbeatThreshold applies to rows with no heartbeat (claimed by a binary
+// from before heartbeats, during a rolling deploy): judged on updated_at as before.
+const staleNoHeartbeatThreshold = time.Hour
 
 // ImportJobRepository persists the async document-import queue (design D7). Rows
 // carry the uploaded archive as bytea plus progress counters a worker updates as
@@ -62,7 +61,7 @@ func (r *ImportJobRepository) ClaimNext(ctx context.Context) (*models.ImportJob,
 		// one unit — a peer never sees it as queued again.
 		if err := tx.Model(&models.ImportJob{}).
 			Where("id = ?", job.ID).
-			Update("status", models.ImportJobStatusRunning).Error; err != nil {
+			Updates(map[string]any{"status": models.ImportJobStatusRunning, "heartbeat_at": gorm.Expr("now()")}).Error; err != nil {
 			return err
 		}
 		return nil
@@ -129,20 +128,60 @@ func (r *ImportJobRepository) Finish(ctx context.Context, id uuid.UUID, status, 
 	return nil
 }
 
-// SweepRunningToFailed reclaims only jobs stuck in `running` past
-// staleRunningThreshold (a crashed process left the row orphaned). Called on
-// worker start. It deliberately does NOT touch a job a live peer replica is
-// actively processing: ClaimNext bumps updated_at at claim time (gorm
-// auto-manages UpdatedAt), so a live import's row stays fresh and is skipped by
-// the age guard — the operator sees a clean failure to retry only for genuinely
-// orphaned rows, not for imports another replica is still running (D9, F3).
+// Heartbeat marks a running job as alive. ErrNotFound when the job is no longer
+// running (swept, finished or requeued), which tells the worker to stop beating.
+func (r *ImportJobRepository) Heartbeat(ctx context.Context, id uuid.UUID) error {
+	res := r.db.WithContext(ctx).
+		Model(&models.ImportJob{}).
+		Where("id = ? AND status = ?", id, models.ImportJobStatusRunning).
+		Update("heartbeat_at", gorm.Expr("now()"))
+	if res.Error != nil {
+		return fmt.Errorf("heartbeat import job: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("%w: import job %s", apperr.ErrNotFound, id)
+	}
+	return nil
+}
+
+// Requeue puts a running job back in the queue with its counters cleared, so a
+// worker shut down mid-import hands the job to the next worker instead of failing it.
+func (r *ImportJobRepository) Requeue(ctx context.Context, id uuid.UUID) error {
+	res := r.db.WithContext(ctx).
+		Model(&models.ImportJob{}).
+		Where("id = ? AND status = ?", id, models.ImportJobStatusRunning).
+		Updates(map[string]any{
+			"status":       models.ImportJobStatusQueued,
+			"heartbeat_at": nil,
+			"error":        "",
+			"total":        0,
+			"imported":     0,
+			"skipped":      0,
+			"failed":       0,
+		})
+	if res.Error != nil {
+		return fmt.Errorf("requeue import job: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("%w: import job %s", apperr.ErrNotFound, id)
+	}
+	return nil
+}
+
+// SweepRunningToFailed fails running jobs whose heartbeat is older than
+// staleHeartbeatThreshold (their worker died), or, for a row that never beat,
+// whose updated_at is older than staleNoHeartbeatThreshold. Cutoffs use the
+// database clock. A job a live replica runs keeps beating and is left alone.
 func (r *ImportJobRepository) SweepRunningToFailed(ctx context.Context) (int64, error) {
 	res := r.db.WithContext(ctx).
 		Model(&models.ImportJob{}).
-		Where("status = ? AND updated_at < ?", models.ImportJobStatusRunning, time.Now().Add(-staleRunningThreshold)).
+		Where(`status = ? AND (
+			(heartbeat_at IS NOT NULL AND heartbeat_at < now() - make_interval(secs => ?))
+			OR (heartbeat_at IS NULL AND updated_at < now() - make_interval(secs => ?)))`,
+			models.ImportJobStatusRunning, staleHeartbeatThreshold.Seconds(), staleNoHeartbeatThreshold.Seconds()).
 		Updates(map[string]any{
 			"status": models.ImportJobStatusFailed,
-			"error":  "interrupted: server restarted while the job was running",
+			"error":  "interrupted: the worker running this job stopped",
 		})
 	if res.Error != nil {
 		return 0, fmt.Errorf("sweep running import jobs: %w", res.Error)

@@ -471,8 +471,9 @@ curl https://mem.example.org/api/admin/import/<id> \
 
 `status` is one of `queued`, `running`, `succeeded`, `failed`. A job is
 visible only within the tenant that owns it — an unknown or cross-tenant id
-returns 404. If the server restarts mid-import, the interrupted job is marked
-`failed` on the next boot rather than sticking in `running` — re-upload to
+returns 404. A server that shuts down mid-import puts the job back in the queue and a
+worker resumes it from the start. If a worker dies without shutting down, its
+job is marked `failed` once its heartbeat is five minutes old — re-upload to
 retry.
 
 The upload is capped by `IMPORT_MAX_UPLOAD_BYTES` (default 32 MiB). This is

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -231,19 +232,54 @@ func main() {
 	retentionRepo := repository.NewRetentionRepository(db)
 	metricEventRepo := repository.NewMetricEventRepository(db)
 
-	// Root context for background work — cancelled on SIGINT/SIGTERM so the
-	// listener, scanners, and HTTP server shut down together.
+	// rootCtx is cancelled on SIGINT/SIGTERM and only starts the shutdown. Background
+	// work runs on bgCtx and the listener on its own context, so each stops in the
+	// order main's shutdown steps set, after HTTP has drained.
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(rootCtx))
+	defer bgCancel()
+	var bgWG sync.WaitGroup
 
 	// Global runtime config + doc-type policy store: atomic snapshots loaded at
 	// boot and recomputed on write. Shared by the service + server layers.
 	globalCfg := globalconfig.New(instanceConfigRepo)
+	// Subscribe before the boot Load so a change landing during startup is not missed.
+	scannerChanged, deadKeyChanged, logLevelChanged := globalCfg.Subscribe(), globalCfg.Subscribe(), globalCfg.Subscribe()
 	policyStore := staleness.NewPolicyStore(db)
 
 	// Read-only metrics aggregator behind GET /api/admin/metrics: event-log
 	// counters + live flagged/soon/archived gauges (policyStore supplies the grace).
 	metricsSvc := service.NewMetricsService(metricEventRepo, sectionRepo, policyStore)
+
+	// Embedding provider
+	embedder, err := service.NewEmbeddingProvider(cfg.EmbeddingProvider, cfg.EmbeddingCfg())
+	if err != nil {
+		slog.Error("failed to create embedding provider", "error", err)
+		os.Exit(1)
+	}
+	slog.Info("embedding provider active", "provider", cfg.EmbeddingProvider, "model", cfg.EmbeddingModel(), "dimensions", cfg.EmbeddingDimensions)
+
+	// Authorization: relation-tuple store + Check engine — the single gate for
+	// admin split, tenant_id override, and cross-tenant/common-pool access.
+	authzStore := authz.NewPostgresStore(db)
+	authzEngine := authz.NewEngine(authzStore)
+
+	// Services
+	memorySvc := service.NewMemoryService(db, docRepo, sectionRepo, embedder, tenantRepo, keyRepo, lintRepo, policyStore, overrideRepo, cleanupRepo, instanceConfigRepo, mutationHistoryRepo, authzStore, service.WithMMRLambda(cfg.MMRLambda), service.WithSnippetChars(cfg.SnippetChars), service.WithCandidatePool(cfg.CandidatePool), service.WithFallbackThreshold(cfg.FallbackThreshold), service.WithEdgeRepository(edgeRepo), service.WithGlobalConfig(globalCfg), service.WithMetricEventRepository(metricEventRepo))
+	// Admin-email seeding (design D4) is only meaningful when OAuth logins resolve.
+	memorySvc.OAuthConfigured = cfg.AuthletEnabled()
+	// Toggle defaults stamped onto every tenant created through the service.
+	memorySvc.TenantDefaults = cfg.TenantDefaults
+	// Global default self-service policy; per-tenant overrides resolve against it.
+	memorySvc.SelfServicePolicyDefault = cfg.SelfServicePolicy
+
+	// Async document-import worker (design D7): wakes on NOTIFY when a job is queued,
+	// with a long fallback poll, and honours IMPORT_WORKER_CONCURRENCY.
+	importWorker := service.NewImportWorker(
+		importJobRepo, memorySvc.ImportDocuments,
+		cfg.ImportWorkerConcurrency, 0, slog.Default(),
+	)
 
 	// Config-invalidation listener: LISTEN must be established (both channels
 	// registered) BEFORE the initial loads below, so a change committed during
@@ -256,7 +292,12 @@ func main() {
 	configListener := pgnotify.New(sqlDB, slog.Default())
 	configListener.Register(models.InstanceConfigNotifyChannel, globalCfg.Load)
 	configListener.Register(models.DocTypePoliciesNotifyChannel, policyStore.Recompute)
-	if err := configListener.Start(rootCtx); err != nil {
+	// A reconnect reloads every channel, so a job queued while disconnected still wakes a worker.
+	configListener.Register(models.ImportJobsNotifyChannel, func(context.Context) error {
+		importWorker.Wake()
+		return nil
+	})
+	if err := configListener.Start(context.WithoutCancel(rootCtx)); err != nil {
 		slog.Warn("config invalidation listener failed to start; replica may serve stale config until it reconnects", "error", err)
 	}
 
@@ -273,14 +314,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Embedding provider
-	embedder, err := service.NewEmbeddingProvider(cfg.EmbeddingProvider, cfg.EmbeddingCfg())
-	if err != nil {
-		slog.Error("failed to create embedding provider", "error", err)
-		os.Exit(1)
-	}
-	slog.Info("embedding provider active", "provider", cfg.EmbeddingProvider, "model", cfg.EmbeddingModel(), "dimensions", cfg.EmbeddingDimensions)
-
 	// Admin email allowlist — bootstrap-only: read from DB global config (env-seeded,
 	// admin-editable, applied at restart) to seed system:memory#admin tuples at
 	// startup; never consulted per request (all decisions go through tuple Check).
@@ -292,10 +325,15 @@ func main() {
 		allowedEmails[i] = strings.TrimSpace(allowedEmails[i])
 	}
 
-	// Authorization: relation-tuple store + Check engine — the single gate for
-	// admin split, tenant_id override, and cross-tenant/common-pool access.
-	authzStore := authz.NewPostgresStore(db)
-	authzEngine := authz.NewEngine(authzStore)
+	// Break-glass reset (task 6.1): runs BEFORE admin seeding and the bootstrap-token
+	// check. It clears the admin set, so seeding first would re-create the admins it
+	// is meant to remove, and HasAnyAdmin would read the pre-reset state. A reset
+	// boot seeds no admin emails (adminSeedEmails), leaving bootstrap armed.
+	if err := maybeResetBootstrap(rootCtx, cfg.MemoryReset, memorySvc, slog.Default()); err != nil {
+		slog.Error("MEMORY_RESET: reset failed; refusing to start", "error", err)
+		os.Exit(1)
+	}
+	allowedEmails = adminSeedEmails(cfg.MemoryReset, allowedEmails)
 
 	// Bootstrap the admin allowlist into system:memory#admin tuples. Startup-only,
 	// idempotent, skips emails with no tenant_user row.
@@ -306,31 +344,11 @@ func main() {
 
 	// Startup self-check (task 6.3): a seeded admin that fails an admin Check means
 	// broken authz wiring / a lockout — refuse to serve. See selfCheckBootstrapAdmins.
-	if err := selfCheckBootstrapAdmins(context.Background(), authzEngine, db, allowedEmails, slog.Default()); err != nil {
-		slog.Error("admin authorization self-check failed; refusing to serve", "error", err)
-		os.Exit(1)
-	}
-
-	// Services
-	memorySvc := service.NewMemoryService(db, docRepo, sectionRepo, embedder, tenantRepo, keyRepo, lintRepo, policyStore, overrideRepo, cleanupRepo, instanceConfigRepo, mutationHistoryRepo, authzStore, service.WithMMRLambda(cfg.MMRLambda), service.WithSnippetChars(cfg.SnippetChars), service.WithCandidatePool(cfg.CandidatePool), service.WithFallbackThreshold(cfg.FallbackThreshold), service.WithEdgeRepository(edgeRepo), service.WithGlobalConfig(globalCfg), service.WithMetricEventRepository(metricEventRepo))
-	// Admin-email seeding (design D4) is only meaningful when OAuth logins resolve.
-	memorySvc.OAuthConfigured = cfg.AuthletEnabled()
-	// Toggle defaults stamped onto every tenant created through the service.
-	memorySvc.TenantDefaults = cfg.TenantDefaults
-	// Global default self-service policy; per-tenant overrides resolve against it.
-	memorySvc.SelfServicePolicyDefault = cfg.SelfServicePolicy
-
-	// Break-glass reset (task 6.1): must run BEFORE the HasAnyAdmin / bootstrap-token
-	// arming below. MEMORY_RESET clears the admin set + system#admin tuple(s), so if
-	// this ran after the check, hasAdmin would reflect the pre-reset state and the
-	// token would be armed to "" (nothing logged) while the /bootstrap gate is left
-	// open — HTTP bootstrap unusable until the next restart. Running it here makes
-	// hasAdmin and the generated+logged token reflect the POST-reset state. DB is
-	// connected, migrations ran, and memorySvc is constructed above; this runs before
-	// anything else starts (scanners, authlet, HTTP server). See maybeResetBootstrap.
-	if err := maybeResetBootstrap(rootCtx, cfg.MemoryReset, memorySvc, slog.Default()); err != nil {
-		slog.Error("MEMORY_RESET: reset failed; refusing to start", "error", err)
-		os.Exit(1)
+	if !cfg.MemoryReset {
+		if err := selfCheckBootstrapAdmins(context.Background(), authzEngine, db, allowedEmails, slog.Default()); err != nil {
+			slog.Error("admin authorization self-check failed; refusing to serve", "error", err)
+			os.Exit(1)
+		}
 	}
 
 	// First-run provisioning (design D1): on an un-bootstrapped instance generate a
@@ -355,42 +373,37 @@ func main() {
 		lintRepo, tenantRepo, cleanupRepo, mutationHistoryRepo, retentionRepo, metricEventRepo, policyStore,
 		globalCfg, cleanupNotifier, slog.Default(),
 	)
-	cleanupScanner.Start(rootCtx)
+	cleanupScanner.SetConfigChanged(scannerChanged)
+	cleanupScanner.Start(bgCtx)
 
 	// Dead-key sweep — hard-deletes API keys dead (revoked/expired) longer than
-	// deadKeyTTLDays so retired keys stop cluttering listings. Shares the cleanup
-	// cadence and rootCtx lifecycle; sweeps once at startup then on the interval.
+	// deadKeyTTLDays so retired keys stop cluttering listings. It follows the live
+	// cleanup interval and sweeps once at startup.
 	const deadKeyTTLDays = 7
 	deadKeyTTL := time.Duration(deadKeyTTLDays) * 24 * time.Hour
-	sweepInterval := time.Duration(cfg.CleanupIntervalHours) * time.Hour
-	if sweepInterval <= 0 {
-		sweepInterval = 24 * time.Hour
-	}
+	bgWG.Add(1)
 	go func() {
-		t := time.NewTicker(sweepInterval)
-		defer t.Stop()
+		defer bgWG.Done()
+		deadKeySweepLoop(bgCtx, slog.Default(),
+			func(ctx context.Context) (int64, error) { return memorySvc.PurgeDeadKeys(ctx, deadKeyTTL) },
+			hoursInterval(globalCfg.CleanupIntervalHours), deadKeyChanged)
+	}()
+
+	// Every replica applies a log_level change, not only the one that served the PATCH.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
 		for {
-			if n, err := memorySvc.PurgeDeadKeys(rootCtx, deadKeyTTL); err != nil {
-				slog.Warn("dead-key sweep failed", "error", err)
-			} else if n > 0 {
-				slog.Info("dead-key sweep purged keys", "count", n)
-			}
 			select {
-			case <-rootCtx.Done():
+			case <-bgCtx.Done():
 				return
-			case <-t.C:
+			case <-logLevelChanged:
+				applyLogLevel(logLevel, globalCfg.LogLevel())
 			}
 		}
 	}()
 
-	// Async document-import worker (design D7). Same background-goroutine lifecycle
-	// as the cleanup scanner, bound to rootCtx: it sweeps interrupted jobs on start
-	// (D9), then drains import_jobs honoring IMPORT_WORKER_CONCURRENCY.
-	importWorker := service.NewImportWorker(
-		importJobRepo, memorySvc.ImportDocuments,
-		cfg.ImportWorkerConcurrency, 2*time.Second, slog.Default(),
-	)
-	importWorker.Start(rootCtx)
+	importWorker.Start(bgCtx)
 
 	// MCP server — admin split resolves through the same Check engine.
 	mcpServer := mcp.NewServer(memorySvc, authzEngine)
@@ -402,6 +415,7 @@ func main() {
 	// is fatal (silent downgrade masked deploy bugs). Unset = /mcp is API-key-only,
 	// Setup skipped.
 	var authletWiring *authletas.Wiring
+	var authletDone <-chan struct{}
 	if cfg.AuthletEnabled() {
 		authletStore := authletstore.New(db)
 
@@ -449,9 +463,8 @@ func main() {
 				"event", "signup.public")
 		}
 		// AS cleanup goroutine: expires codes/tokens/DCR clients, rotates signing
-		// keys. Returns a channel closed on ctx cancel; we don't wait on it
-		// (http.Server shutdown bounds our exit).
-		_ = authletWiring.RunCleanup(rootCtx)
+		// keys. The channel closes after bgCtx is cancelled; shutdown waits on it.
+		authletDone = authletWiring.RunCleanup(bgCtx)
 	}
 
 	handler := server.NewHandler(server.Deps{
@@ -480,22 +493,51 @@ func main() {
 		WriteTimeout: 60 * time.Second,
 	}
 
+	serveErr := make(chan error, 1)
 	go func() {
 		defer panicguard.Recover(slog.Default(), "http server goroutine")
 		slog.Info("memory-mcp listening", "addr", cfg.ServerAddr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("server error", "error", err)
-			os.Exit(1)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
 		}
 	}()
 
-	<-rootCtx.Done()
-	slog.Info("shutting down...")
-	configListener.Stop()
+	failed := false
+	select {
+	case <-rootCtx.Done():
+		slog.Info("shutting down...")
+	case err := <-serveErr:
+		failed = true
+		slog.Error("server error; shutting down", "error", err)
+	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Ordered shutdown under one deadline: stop taking requests, then stop the
+	// background workers and drain what they hold, then the config listener, and
+	// close the database pool last.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("server shutdown error", "error", err)
+	runShutdown(shutdownCtx, slog.Default(), []shutdownStep{
+		{"http server", capped(10*time.Second, srv.Shutdown)},
+		{"background workers", func(ctx context.Context) error {
+			bgCancel()
+			waiters := []func(context.Context) error{cleanupScanner.Wait, func(ctx context.Context) error {
+				done := make(chan struct{})
+				go func() { bgWG.Wait(); close(done) }()
+				return waitChan(done)(ctx)
+			}}
+			if authletDone != nil {
+				waiters = append(waiters, waitChan(authletDone))
+			}
+			return waitAll(ctx, waiters...)
+		}},
+		// The pool must outlive the worker's requeue write, so wait on it with its own
+		// budget even if the overall deadline has passed.
+		{"import worker", ownBudget(10*time.Second, importWorker.Wait)},
+		{"memory service queue", memorySvc.Shutdown},
+		{"config listener", func(context.Context) error { configListener.Stop(); return nil }},
+		{"database", func(context.Context) error { return sqlDB.Close() }},
+	})
+	if failed {
+		os.Exit(1)
 	}
 }

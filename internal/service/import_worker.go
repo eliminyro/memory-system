@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,6 +40,8 @@ type importJobQueue interface {
 	ClaimNext(ctx context.Context) (*models.ImportJob, error)
 	UpdateProgress(ctx context.Context, id uuid.UUID, total, imported, skipped, failed int) error
 	Finish(ctx context.Context, id uuid.UUID, status, errMsg string, total, imported, skipped, failed int) error
+	Heartbeat(ctx context.Context, id uuid.UUID) error
+	Requeue(ctx context.Context, id uuid.UUID) error
 	SweepRunningToFailed(ctx context.Context) (int64, error)
 }
 
@@ -47,19 +50,30 @@ type importJobQueue interface {
 // real embedding provider or DB.
 type importFunc func(ctx context.Context, tenantID uuid.UUID, src DocSource) (ImportResult, error)
 
-// ImportWorker drains the import_jobs queue in-process (design D7). It is started
-// beside the cleanup scanner in cmd/server/main.go and bound to the root context;
-// cancelling that context stops all of its goroutines.
+const (
+	defaultImportPoll      = 5 * time.Minute
+	defaultImportHeartbeat = 30 * time.Second
+	// importWriteTimeout bounds the terminal write made after ctx is cancelled.
+	importWriteTimeout = 10 * time.Second
+)
+
+// ImportWorker drains the import_jobs queue in-process (design D7). It wakes on
+// Wake (fed by NOTIFY) and falls back to a slow poll; cancelling the Start
+// context stops it, and Wait drains in-flight jobs.
 type ImportWorker struct {
 	jobs        importJobQueue
 	importDocs  importFunc
 	concurrency int
 	interval    time.Duration
+	heartbeat   time.Duration
 	logger      *slog.Logger
+
+	wake chan struct{}
+	wg   sync.WaitGroup
 }
 
-// NewImportWorker builds a worker. concurrency < 1 is treated as 1; interval <= 0
-// falls back to a sane default poll cadence.
+// NewImportWorker builds a worker. concurrency < 1 is treated as 1; interval is
+// the fallback poll between wake-ups (<= 0 means five minutes).
 func NewImportWorker(jobs importJobQueue, importDocs importFunc, concurrency int, interval time.Duration, logger *slog.Logger) *ImportWorker {
 	if logger == nil {
 		logger = slog.Default()
@@ -68,33 +82,66 @@ func NewImportWorker(jobs importJobQueue, importDocs importFunc, concurrency int
 		concurrency = 1
 	}
 	if interval <= 0 {
-		interval = 2 * time.Second
+		interval = defaultImportPoll
 	}
 	return &ImportWorker{
 		jobs:        jobs,
 		importDocs:  importDocs,
 		concurrency: concurrency,
 		interval:    interval,
+		heartbeat:   defaultImportHeartbeat,
 		logger:      logger,
+		wake:        make(chan struct{}, concurrency),
 	}
 }
 
-// Start sweeps interrupted jobs (D9) then launches `concurrency` polling
-// goroutines. Non-blocking, mirroring cleanup.Scanner.Start.
+// Wake tells an idle worker goroutine to look for queued jobs now. It never
+// blocks and is safe before Start; tokens beyond the buffer are redundant.
+func (w *ImportWorker) Wake() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Start sweeps dead workers' jobs then launches `concurrency` goroutines.
+// Non-blocking; Wait joins them after ctx is cancelled.
 func (w *ImportWorker) Start(ctx context.Context) {
-	if n, err := w.jobs.SweepRunningToFailed(ctx); err != nil {
-		w.logger.Error("import worker: sweep interrupted jobs failed", "error", err)
-	} else if n > 0 {
-		w.logger.Warn("import worker: marked interrupted jobs failed", "count", n)
-	}
+	w.sweep(ctx)
 	for i := 0; i < w.concurrency; i++ {
-		go w.loop(ctx)
+		w.wg.Add(1)
+		go w.loop(ctx, i == 0)
 	}
 }
 
-// loop drains the queue, then waits one tick (or ctx cancel) before draining
-// again. There is no notify channel, so a ticker is the trigger.
-func (w *ImportWorker) loop(ctx context.Context) {
+// Wait blocks until every worker goroutine has exited or ctx expires.
+func (w *ImportWorker) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		w.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *ImportWorker) sweep(ctx context.Context) {
+	if n, err := w.jobs.SweepRunningToFailed(ctx); err != nil {
+		w.logger.Error("import worker: sweep stale jobs failed", "error", err)
+	} else if n > 0 {
+		w.logger.Warn("import worker: marked jobs with a dead worker as failed", "count", n)
+	}
+}
+
+// loop drains the queue, then sleeps until a wake-up, the fallback poll, or ctx
+// cancel. The first goroutine also re-runs the stale sweep on each poll, so a
+// worker that died after this replica started is still noticed.
+func (w *ImportWorker) loop(ctx context.Context, sweeper bool) {
+	defer w.wg.Done()
 	t := time.NewTicker(w.interval)
 	defer t.Stop()
 	for {
@@ -102,7 +149,11 @@ func (w *ImportWorker) loop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-w.wake:
 		case <-t.C:
+			if sweeper {
+				w.sweep(ctx)
+			}
 		}
 	}
 }
@@ -116,7 +167,9 @@ func (w *ImportWorker) drain(ctx context.Context) {
 		}
 		job, err := w.jobs.ClaimNext(ctx)
 		if err != nil {
-			w.logger.Error("import worker: claim next failed", "error", err)
+			if ctx.Err() == nil {
+				w.logger.Error("import worker: claim next failed", "error", err)
+			}
 			return
 		}
 		if job == nil {
@@ -131,15 +184,83 @@ func (w *ImportWorker) drain(ctx context.Context) {
 	}
 }
 
+// beat refreshes the job's heartbeat until stop is called. When the heartbeat
+// finds the job no longer running (swept as failed), it calls lost so the import
+// run is cancelled instead of continuing for a row that will never accept results.
+func (w *ImportWorker) beat(ctx context.Context, id uuid.UUID, lost func()) (stop func()) {
+	bctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(w.heartbeat)
+		defer t.Stop()
+		for {
+			select {
+			case <-bctx.Done():
+				return
+			case <-t.C:
+				hctx, hcancel := context.WithTimeout(bctx, importWriteTimeout)
+				err := w.jobs.Heartbeat(hctx, id)
+				hcancel()
+				if err == nil {
+					continue
+				}
+				if errors.Is(err, apperr.ErrNotFound) {
+					lost()
+					return
+				}
+				if bctx.Err() == nil {
+					w.logger.Warn("import worker: heartbeat failed", "job_id", id, "error", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// requeue hands an interrupted job back to the queue. It uses a context detached
+// from the cancelled one so the write lands during shutdown.
+func (w *ImportWorker) requeue(ctx context.Context, id uuid.UUID) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importWriteTimeout)
+	defer cancel()
+	if err := w.jobs.Requeue(wctx, id); err != nil {
+		if errors.Is(err, apperr.ErrNotFound) {
+			w.logger.Info("import worker: job no longer running; not requeued", "job_id", id)
+			return
+		}
+		w.logger.Error("import worker: requeue interrupted job failed", "job_id", id, "error", err)
+		return
+	}
+	w.logger.Info("import worker: shutdown interrupted a job; requeued it", "job_id", id)
+}
+
 // process extracts the job's archive in memory and feeds each .md entry to the
-// shared ingest core, driving the row queued->running->succeeded|failed.
+// shared ingest core, driving the row queued->running->succeeded|failed. A ctx
+// cancelled mid-import requeues the job instead. A run that returned no error is
+// finished even if ctx was cancelled after it completed.
 //
-// Every terminal/progress write is status-guarded (WHERE status = running) in the
-// repo. If a peer replica's startup sweep already reclaimed this row as failed
-// (rolling deploy, design D9), those writes match no row and report ErrNotFound.
-// That is an expected outcome, not an error: the worker logs it and stops so the
-// swept "failed" terminal state wins deterministically.
+// Terminal and progress writes are status-guarded (WHERE status = running): if
+// the stale sweep already failed the row, they match nothing and report
+// ErrNotFound, which is expected, not an error. The sweep's "failed" then stands.
 func (w *ImportWorker) process(ctx context.Context, job *models.ImportJob) {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	stopBeat := w.beat(ctx, job.ID, cancelRun)
+	defer stopBeat()
+
+	// interrupted: shutdown (ctx) cancelled the run, so hand the job back. If only
+	// runCtx ended, the heartbeat found the job gone and there is nothing to write.
+	interrupted := func() {
+		if ctx.Err() != nil {
+			w.requeue(ctx, job.ID)
+			return
+		}
+		w.logger.Info("import worker: job no longer running; abandoning the run", "job_id", job.ID)
+	}
+
 	src, total, err := zipDocSource(job.Archive)
 	if err != nil {
 		w.finish(ctx, job.ID, models.ImportJobStatusFailed, fmt.Sprintf("open archive: %v", err), 0, 0, 0, 0)
@@ -148,15 +269,23 @@ func (w *ImportWorker) process(ctx context.Context, job *models.ImportJob) {
 
 	// Seed the total so a poller sees the expected document count while the job
 	// runs; the shared core reports final counts atomically at the end.
-	if err := w.jobs.UpdateProgress(ctx, job.ID, total, 0, 0, 0); err != nil {
+	if err := w.jobs.UpdateProgress(runCtx, job.ID, total, 0, 0, 0); err != nil {
 		if errors.Is(err, apperr.ErrNotFound) {
-			w.logger.Info("import worker: job no longer running; another worker's startup sweep reclaimed it", "job_id", job.ID)
+			w.logger.Info("import worker: job no longer running; the stale sweep reclaimed it", "job_id", job.ID)
+			return
+		}
+		if runCtx.Err() != nil {
+			interrupted()
 			return
 		}
 		w.logger.Warn("import worker: seed progress failed", "job_id", job.ID, "error", err)
 	}
 
-	res, err := w.importDocs(ctx, job.TenantID, src)
+	res, err := w.importDocs(runCtx, job.TenantID, src)
+	if err != nil && runCtx.Err() != nil {
+		interrupted()
+		return
+	}
 	if err != nil {
 		w.finish(ctx, job.ID, models.ImportJobStatusFailed, err.Error(), total, res.Imported, res.Skipped, res.Failed)
 		return
@@ -176,17 +305,17 @@ func (w *ImportWorker) process(ctx context.Context, job *models.ImportJob) {
 }
 
 // finish writes the terminal row state, treating "job no longer running" as an
-// expected outcome rather than an error. When the status-guarded Finish matches
-// no row (ErrNotFound) a peer worker's startup sweep already marked the job
-// failed, so the terminal state is deterministic (failed wins) — the worker logs
-// at info and returns instead of raising an error.
+// expected outcome rather than an error. The write is detached from ctx so a
+// job that completed just as shutdown began still records its result.
 func (w *ImportWorker) finish(ctx context.Context, id uuid.UUID, status, errMsg string, total, imported, skipped, failed int) {
-	err := w.jobs.Finish(ctx, id, status, errMsg, total, imported, skipped, failed)
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importWriteTimeout)
+	defer cancel()
+	err := w.jobs.Finish(wctx, id, status, errMsg, total, imported, skipped, failed)
 	if err == nil {
 		return
 	}
 	if errors.Is(err, apperr.ErrNotFound) {
-		w.logger.Info("import worker: job no longer running; another worker's startup sweep reclaimed it", "job_id", id, "attempted_status", status)
+		w.logger.Info("import worker: job no longer running; the stale sweep reclaimed it", "job_id", id, "attempted_status", status)
 		return
 	}
 	w.logger.Error("import worker: finish failed", "job_id", id, "attempted_status", status, "error", err)

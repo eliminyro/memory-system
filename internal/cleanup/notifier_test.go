@@ -56,7 +56,7 @@ func TestSendScanSummary_PostsJSON(t *testing.T) {
 	defer srv.Close()
 
 	n := NewNotifier(fakeConfig{webhookURL: srv.URL})
-	stats := ScanStats{TenantsScanned: 3, PairsFound: 5, PairsInserted: 4, PairsSkipped: 1, HistoryPruned: 2}
+	stats := ScanStats{TenantsScanned: 3, PairsFound: 5, PairsInserted: 4, PairsSkipped: 1, HistoryPruned: 2, MetricsPruned: 7, DocsEvicted: 8, DocsArchived: 9}
 	if err := n.SendScanSummary(context.Background(), stats); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -71,6 +71,29 @@ func TestSendScanSummary_PostsJSON(t *testing.T) {
 	}
 	if got.TenantsScanned != 3 || got.PairsFound != 5 || got.PairsInserted != 4 || got.PairsSkipped != 1 || got.HistoryPruned != 2 {
 		t.Errorf("summary body mismatch: %+v", got)
+	}
+	if got.MetricsPruned != 7 || got.DocsEvicted != 8 || got.DocsArchived != 9 {
+		t.Errorf("sweep counts missing from payload: %+v", got)
+	}
+}
+
+// TestSendScanSummary_SkipsIdleCycle: a cycle that only re-found pairs already in
+// the queue changed nothing, so it must not post (it would repeat every interval).
+func TestSendScanSummary_SkipsIdleCycle(t *testing.T) {
+	called := false
+	n := &Notifier{
+		gc: fakeConfig{webhookURL: "https://example.com/hook"},
+		client: &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+			called = true
+			return nil, errors.New("must not be called")
+		})},
+	}
+	idle := ScanStats{TenantsScanned: 4, PairsFound: 3, PairsSkipped: 3}
+	if err := n.SendScanSummary(context.Background(), idle); err != nil {
+		t.Fatalf("idle cycle should be a no-op, got %v", err)
+	}
+	if called {
+		t.Fatal("idle cycle must not make a request")
 	}
 }
 
@@ -93,7 +116,7 @@ func TestSendScanSummary_TransportErrorDoesNotLeakURL(t *testing.T) {
 		t.Fatalf("precondition: raw client.Do error should embed the URL, got %v", rawErr)
 	}
 
-	err := n.SendScanSummary(context.Background(), ScanStats{})
+	err := n.SendScanSummary(context.Background(), ScanStats{DocsEvicted: 1})
 	if err == nil {
 		t.Fatal("expected a transport error, got nil")
 	}
