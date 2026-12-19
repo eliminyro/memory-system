@@ -39,8 +39,8 @@ github.com/caarlos0/env/v10 v10.0.0/go.mod h1:ZfulV76NvVPw3tm591U4SwL3Xx9ldzBP9a
 github.com/coreos/go-oidc/v3 v3.18.0 h1:V9orjXynvu5wiC9SemFTWnG4F45v403aIcjWo0d41+A=
 github.com/coreos/go-oidc/v3 v3.18.0/go.mod h1:DYCf24+ncYi+XkIH97GY1+dqoRlbaSI26KVTCI9SrY4=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/eliminyro/authlet v1.1.0 h1:Vyh5zvM41YNcuXcvANDoV1zQnei6laf9h+WG/t4xdCE=
-github.com/eliminyro/authlet v1.1.0/go.mod h1:9H4f1jKybYiab2AmjOgjeu4J63q96UNc6mGH4PTZz64=
+github.com/eliminyro/authlet v1.1.1 h1:91snUrHnNc58uR960KPw3OIlRfQ7wVEOMfiT7ajQ5fY=
+github.com/eliminyro/authlet v1.1.1/go.mod h1:9H4f1jKybYiab2AmjOgjeu4J63q96UNc6mGH4PTZz64=
 github.com/go-chi/chi/v5 v5.2.5 h1:Eg4myHZBjyvJmAFjFvWgrqDTXFyOzjj7YIm3L3mu6Ug=
 github.com/go-chi/chi/v5 v5.2.5/go.mod h1:X7Gx4mteadT3eDOMTsXzmI4/rwUpOwBHLpAfupzFJP0=
 github.com/go-jose/go-jose/v4 v4.1.6 h1:sNRkftxFJxwsILiQukqp5z83QBSmntVwmgRY7AqBDO4=

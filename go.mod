@@ -7,7 +7,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.1
 	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.66.1
 	github.com/caarlos0/env/v10 v10.0.0
-	github.com/eliminyro/authlet v1.1.0
+	github.com/eliminyro/authlet v1.1.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/lib/pq v1.12.3
