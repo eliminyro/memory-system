@@ -725,7 +725,13 @@ func (r *SectionRepository) FlagSectionsByDoc(ctx context.Context, docIDs []uuid
 		return nil
 	}
 	const sql = `UPDATE sections SET flagged_at = ?, flag_reason = ? WHERE document_id IN ?`
-	if err := r.db.WithContext(ctx).Exec(sql, at, reason, docIDs).Error; err != nil {
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := NewDocumentRepository(tx).LockAscending(ctx, docIDs...); err != nil {
+			return err
+		}
+		return tx.Exec(sql, at, reason, docIDs).Error
+	})
+	if err != nil {
 		return fmt.Errorf("flag sections by doc: %w", err)
 	}
 	return nil
@@ -780,14 +786,8 @@ func (r *SectionRepository) FlagChangedPaths(ctx context.Context, tenantID uuid.
 	if len(paths) == 0 {
 		return 0, nil
 	}
-	const sql = `
-		UPDATE sections s
-		SET flagged_at = ?, flag_reason = ?
-		FROM documents d
-		WHERE s.document_id = d.id
-		  AND d.tenant_id = ?
-		  AND d.archived_at IS NULL
-		  AND EXISTS (
+	const match = `
+		EXISTS (
 			SELECT 1
 			FROM jsonb_array_elements_text(
 				   CASE WHEN jsonb_typeof(s.verify_hints) = 'array'
@@ -795,12 +795,44 @@ func (r *SectionRepository) FlagChangedPaths(ctx context.Context, tenantID uuid.
 				 ) AS h(hint)
 			JOIN unnest(?::text[]) AS p(path)
 			  ON starts_with(split_part(h.hint, ':', 1), p.path)
-		  )`
-	res := r.db.WithContext(ctx).Exec(sql, at, reason, tenantID, pq.StringArray(paths))
-	if res.Error != nil {
-		return 0, fmt.Errorf("flag changed paths: %w", res.Error)
+		)`
+	const selectDocs = `
+		SELECT DISTINCT d.id
+		FROM sections s
+		JOIN documents d ON d.id = s.document_id
+		WHERE d.tenant_id = ?
+		  AND d.archived_at IS NULL
+		  AND ` + match
+	const update = `
+		UPDATE sections s
+		SET flagged_at = ?, flag_reason = ?
+		FROM documents d
+		WHERE s.document_id = d.id
+		  AND d.tenant_id = ?
+		  AND d.archived_at IS NULL
+		  AND d.id IN ?
+		  AND ` + match
+	hints := pq.StringArray(paths)
+	var affected int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var docIDs []uuid.UUID
+		if err := tx.Raw(selectDocs, tenantID, hints).Scan(&docIDs).Error; err != nil {
+			return err
+		}
+		if len(docIDs) == 0 {
+			return nil
+		}
+		if err := NewDocumentRepository(tx).LockAscending(ctx, docIDs...); err != nil {
+			return err
+		}
+		res := tx.Exec(update, at, reason, tenantID, docIDs, hints)
+		affected = res.RowsAffected
+		return res.Error
+	})
+	if err != nil {
+		return 0, fmt.Errorf("flag changed paths: %w", err)
 	}
-	return res.RowsAffected, nil
+	return affected, nil
 }
 
 // GaugeCount is one gauge cell: a per tenant × doc_type count feeding the metrics

@@ -122,7 +122,7 @@ func (s *MemoryService) MergeDocuments(
 
 		// Lock both docs so the merge serializes with put_section / update_section,
 		// then re-read: either may have been deleted or archived while waiting.
-		if err := lockDocumentsAscending(ctx, txDocs, winnerID, loserID); err != nil {
+		if err := txDocs.LockAscending(ctx, winnerID, loserID); err != nil {
 			return err
 		}
 		locked := make(map[uuid.UUID]*models.Document, 2)
