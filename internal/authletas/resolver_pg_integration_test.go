@@ -6,27 +6,20 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
-	"os"
 	"testing"
 
 	"github.com/eliminyro/authlet/pkg/idp"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/eliminyro/memory-system/internal/database"
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
 
 // A claim email already held by another identity makes Postgres reject the email
 // update with 23505. The login still succeeds and the stored email stays.
 func TestMemoryUserResolver_EmailRefreshConflictKeepsOldEmail_Postgres(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	require.NoError(t, err)
-	require.NoError(t, database.Migrate(db, "fake", "fake", 768, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
+	db := pgtest.Open(t)
 
 	suffix := uuid.NewString()
 	t1 := models.Tenant{Name: "refresh-1-" + suffix}

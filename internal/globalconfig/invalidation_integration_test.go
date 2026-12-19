@@ -6,38 +6,22 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"github.com/eliminyro/memory-system/internal/database"
 	"github.com/eliminyro/memory-system/internal/globalconfig"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/pgnotify"
 	"github.com/eliminyro/memory-system/internal/repository"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
-
-const invDim = 768
 
 func openInvPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	require.NoError(t, err)
-	require.NoError(t, database.Migrate(db, "fake", "fake", invDim,
-		database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
+	return pgtest.Open(t)
 }
 
 // TestConfigInvalidation_WriteObservedByListener proves a write on one connection

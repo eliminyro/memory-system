@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
 	"testing"
 	"time"
 
@@ -15,9 +14,9 @@ import (
 	"github.com/pgvector/pgvector-go"
 	"gorm.io/gorm"
 
-	"github.com/eliminyro/memory-system/internal/database"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/repository"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
 
 // dupTestDim matches the dimension the other Postgres integration tests use so a
@@ -26,23 +25,7 @@ const dupTestDim = 768
 
 func openLintPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if err := database.Migrate(db, "fake", "fake", dupTestDim, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
+	return pgtest.Open(t)
 }
 
 func normalizeVec(v []float32) {

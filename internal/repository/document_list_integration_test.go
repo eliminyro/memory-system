@@ -4,7 +4,6 @@ package repository_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -12,29 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"github.com/eliminyro/memory-system/internal/database"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/repository"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
-
-const listDim = 768
 
 func openListPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	require.NoError(t, err)
-	require.NoError(t, database.Migrate(db, "fake", "fake", listDim,
-		database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
+	return pgtest.Open(t)
 }
 
 func listTenant(t *testing.T, db *gorm.DB) uuid.UUID {

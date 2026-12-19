@@ -21,7 +21,7 @@ import (
 // clearAdmins removes every system:memory#admin tuple so a test starts from an
 // un-bootstrapped instance. system:memory is a global singleton object (not
 // tenant-scoped), so unlike other fixtures it cannot be isolated by a random
-// UUID; the integration suite runs with -p 1, so this global reset is safe.
+// UUID; each package has its own database, so this global reset is safe.
 // Mirrors internal/service/bootstrap_integration_test.go's clearAdmins.
 func clearAdmins(t *testing.T, db *gorm.DB) {
 	t.Helper()

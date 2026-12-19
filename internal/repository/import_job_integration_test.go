@@ -5,7 +5,6 @@ package repository_test
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -14,36 +13,24 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"github.com/eliminyro/memory-system/internal/database"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/repository"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
 
-// openImportJobPG connects the repository integration suite to TEST_DATABASE_URL,
-// migrating with the shared 768-dim so a co-located test DB stays consistent.
+// openImportJobPG opens the migrated test database with no queued or running import jobs.
 func openImportJobPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	require.NoError(t, err)
-	require.NoError(t, database.Migrate(db, "fake", "fake", 768, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
+	db := pgtest.Open(t)
 	// ClaimNext and the sweep are global: retire queued/running rows left by other
-	// tests or aborted runs before and after, so assertions see only this test's jobs.
+	// tests before and after, so assertions see only this test's jobs.
 	retire := func() {
 		_ = db.Exec("UPDATE import_jobs SET status = ?, error = 'test isolation' WHERE status IN (?, ?)",
 			models.ImportJobStatusFailed, models.ImportJobStatusQueued, models.ImportJobStatusRunning).Error
 	}
 	retire()
-	t.Cleanup(func() {
-		retire()
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(retire)
 	return db
 }
 
