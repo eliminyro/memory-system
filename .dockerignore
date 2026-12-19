@@ -35,3 +35,7 @@ openspec/
 # Legacy
 **/superpowers
 /admin
+
+# CI Go cache-mount staging dirs (release workflow)
+/gocache-*
+/scratch

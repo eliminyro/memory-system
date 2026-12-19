@@ -514,10 +514,10 @@ go test -tags=integration ./...
 ```
 
 Releases are automated: on a green CI run on `master`, the release workflow computes the
-next version, tags it, builds and pushes a multi-arch image to `ghcr.io/eliminyro/memory-system`
-(mirrored to Docker Hub when its credentials are configured), and runs
-[`goreleaser`](.goreleaser.yaml) to produce the `memory-mcp` binary, archives, checksums,
-SBOMs, and a GitHub Release.
+next version and tags it. The multi-arch image (`ghcr.io/eliminyro/memory-system`, mirrored
+to Docker Hub when its credentials are configured) and [`goreleaser`](.goreleaser.yaml)
+(the `memory-mcp` binary, archives, checksums, SBOMs) then build in parallel, and the
+GitHub Release is published once all of them succeed.
 
 ## Paging
 

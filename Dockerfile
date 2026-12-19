@@ -4,7 +4,8 @@
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 COPY . .
 # BUILD_* are passed at build time by the release workflow (--build-arg) and
 # stamped into the server binary so /~/version reports the real release — matching
@@ -14,7 +15,8 @@ ARG BUILD_COMMIT=unknown
 ARG BUILD_VERSION=dev
 ARG BUILD_DATE=
 ARG TARGETOS TARGETARCH
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
     -ldflags="-s -w -X github.com/eliminyro/memory-system/internal/version.Version=${BUILD_VERSION} -X github.com/eliminyro/memory-system/internal/version.Commit=${BUILD_COMMIT} -X github.com/eliminyro/memory-system/internal/version.Date=${BUILD_DATE}" \
     -o /memory-server ./cmd/server
 
