@@ -233,10 +233,6 @@ type MemoryService struct {
 	// Set once at startup from config.SelfServicePolicy. Empty (offline CLI /
 	// tests) resolves to "open" — no lockout.
 	SelfServicePolicyDefault string
-	// mmrLambda is the configured MMR diversity re-rank default for Search; nil
-	// (no WithMMRLambda option) leaves HybridSearch's plain fused-and-sorted path
-	// unchanged, preserving existing behavior for every caller that doesn't set it.
-	mmrLambda *float64
 	// snippetChars caps the match-centered window Search returns when snippet=true.
 	// Set explicitly in NewMemoryService so a service built without WithSnippetChars
 	// still gets the default, not the int zero value (which would blank snippets).
@@ -288,15 +284,6 @@ const defaultDuplicateThreshold = 0.85
 
 // Option configures optional MemoryService behavior at construction time.
 type Option func(*MemoryService)
-
-// WithMMRLambda sets the default MMR diversity lambda applied to every Search
-// call. Without this option mmrLambda stays nil and MMR re-ranking is off.
-func WithMMRLambda(lambda float64) Option {
-	return func(s *MemoryService) {
-		l := lambda
-		s.mmrLambda = &l
-	}
-}
 
 // WithSnippetChars sets the match-centered snippet window size (chars) applied
 // when Search runs in snippet mode. Without it snippetChars keeps its default.
@@ -607,14 +594,14 @@ func (s *MemoryService) effectiveDuplicateThreshold(override *float64) float64 {
 	return defaultDuplicateThreshold
 }
 
-// effectiveMMRLambda resolves the Search MMR lambda: the live global value via
-// the accessor, else the construction-time fallback (nil = MMR off).
+// effectiveMMRLambda resolves the Search MMR lambda from the live global config;
+// nil (MMR off) for a service built without one.
 func (s *MemoryService) effectiveMMRLambda() *float64 {
 	if s.globalCfg != nil {
 		l := s.globalCfg.MMRLambda()
 		return &l
 	}
-	return s.mmrLambda
+	return nil
 }
 
 // effectiveCandidatePool resolves the per-list HybridSearch LIMIT: the live
