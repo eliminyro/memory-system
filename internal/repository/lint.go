@@ -109,6 +109,11 @@ func (r *LintRepository) runBoundedScan(ctx context.Context, dest any, sql strin
 		if err := tx.Exec("SET LOCAL jit = off").Error; err != nil {
 			return err
 		}
+		// The scanner reuses this prepared statement for every tenant; after five runs
+		// Postgres may switch to a generic plan, which is ~15x slower on a large tenant.
+		if err := tx.Exec("SET LOCAL plan_cache_mode = force_custom_plan").Error; err != nil {
+			return err
+		}
 		return tx.Raw(sql, args...).Scan(dest).Error
 	})
 }
