@@ -15,6 +15,10 @@ import (
 	"github.com/eliminyro/memory-system/internal/models"
 )
 
+// policyPatchAdvisoryLock serializes doc_type policy patches; distinct from the
+// migrate lock key.
+const policyPatchAdvisoryLock int64 = 0x504F4C4943593031 // "POLICY01"
+
 // PolicyStore holds the effective doc_type policy set behind an atomic snapshot,
 // loaded once at boot and recomputed on admin write (no TTL, no per-request DB
 // hit). config-invalidation reloads it on other replicas via Recompute.
@@ -84,16 +88,42 @@ func (s *PolicyStore) Rows(ctx context.Context) ([]models.DocTypePolicy, error) 
 
 // Upsert writes one policy row (insert or update by doc_type), firing the trigger.
 func (s *PolicyStore) Upsert(ctx context.Context, row models.DocTypePolicy) error {
+	return upsertRow(s.db.WithContext(ctx), row)
+}
+
+func upsertRow(db *gorm.DB, row models.DocTypePolicy) error {
 	if len(row.Rules) == 0 {
 		row.Rules = []byte("{}")
 	}
-	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+	if err := db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "doc_type"}},
 		UpdateAll: true,
 	}).Create(&row).Error; err != nil {
 		return fmt.Errorf("upsert doc_type_policy %q: %w", row.DocType, err)
 	}
 	return nil
+}
+
+// Patch read-merge-writes one policy row under a transaction-scoped advisory lock,
+// so concurrent patches to the same or different fields serialize instead of one
+// overwriting the other (an advisory lock also covers a row that does not exist
+// yet). build receives every current row and returns the row to store; its error
+// aborts the write.
+func (s *PolicyStore) Patch(ctx context.Context, build func(rows []models.DocTypePolicy) (models.DocTypePolicy, error)) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`SELECT pg_advisory_xact_lock(?)`, policyPatchAdvisoryLock).Error; err != nil {
+			return fmt.Errorf("lock doc_type_policies: %w", err)
+		}
+		var rows []models.DocTypePolicy
+		if err := tx.Find(&rows).Error; err != nil {
+			return fmt.Errorf("read doc_type_policies: %w", err)
+		}
+		row, err := build(rows)
+		if err != nil {
+			return err
+		}
+		return upsertRow(tx, row)
+	})
 }
 
 // EffectiveFor returns a doc_type's effective policy, falling back to the

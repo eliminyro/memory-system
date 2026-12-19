@@ -127,16 +127,6 @@ func BaselineGlobalConfigDefaults() GlobalConfigDefaults {
 
 func Migrate(db *gorm.DB, provider, model string, dimensions int, td TenantColumnDefaults, gc GlobalConfigDefaults) error {
 	slog.Info("running migrations", "provider", provider, "model", model, "dimensions", dimensions)
-	// Check existing vector dimensions BEFORE AutoMigrate (which may reset atttypmod).
-	var existingDim int
-	dimErr := db.Raw(`
-		SELECT vector_dims(embedding) FROM sections WHERE embedding IS NOT NULL LIMIT 1
-	`).Scan(&existingDim).Error
-	corpusPopulated := dimErr == nil && existingDim > 0
-	if corpusPopulated && existingDim != dimensions {
-		return fmt.Errorf("embedding dimension mismatch: existing vectors are %d-dim, config wants %d — re-embed all data to fix", existingDim, dimensions)
-	}
-
 	// All DDL, backfills, and seeds in one transaction so a crash rolls back
 	// cleanly. Postgres allows DDL in transactions: CREATE/ALTER/UPDATE/INSERT.
 	if err := db.Transaction(func(tx *gorm.DB) error {
@@ -148,6 +138,16 @@ func Migrate(db *gorm.DB, provider, model string, dimensions int, td TenantColum
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", migrateAdvisoryLock).Error; err != nil {
 			return fmt.Errorf("acquire migrate advisory lock: %w", err)
 		}
+		// Probe the corpus under the lock and BEFORE AutoMigrate (which may reset
+		// atttypmod). A probe error aborts the boot: it must never read as "empty".
+		existingDim, err := probeCorpusDim(tx)
+		if err != nil {
+			return fmt.Errorf("probe existing embeddings: %w", err)
+		}
+		corpusPopulated := existingDim > 0
+		if corpusPopulated && existingDim != dimensions {
+			return fmt.Errorf("embedding dimension mismatch: existing vectors are %d-dim, config wants %d — re-embed all data to fix", existingDim, dimensions)
+		}
 		return migrateInTx(tx, provider, model, dimensions, corpusPopulated, td, gc)
 	}); err != nil {
 		return err
@@ -155,6 +155,29 @@ func Migrate(db *gorm.DB, provider, model string, dimensions int, td TenantColum
 
 	slog.Info("migrations complete")
 	return nil
+}
+
+// probeCorpusDim returns the dimension of any stored section embedding, or 0 when the
+// corpus is empty or the sections table does not exist yet (fresh database). Any other
+// error is returned; existence is checked first because a failed statement would abort
+// the surrounding transaction.
+func probeCorpusDim(tx *gorm.DB) (int, error) {
+	var hasColumn bool
+	if err := tx.Raw(`
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = 'sections' AND column_name = 'embedding'
+		)`).Scan(&hasColumn).Error; err != nil {
+		return 0, err
+	}
+	if !hasColumn {
+		return 0, nil
+	}
+	var dim int
+	if err := tx.Raw(`SELECT vector_dims(embedding) FROM sections WHERE embedding IS NOT NULL LIMIT 1`).Scan(&dim).Error; err != nil {
+		return 0, err
+	}
+	return dim, nil
 }
 
 func migrateInTx(tx *gorm.DB, provider, model string, dimensions int, corpusPopulated bool, td TenantColumnDefaults, gc GlobalConfigDefaults) error {

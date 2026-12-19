@@ -3,6 +3,8 @@
 package database_test
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -115,4 +117,43 @@ func TestMigrateEmbeddingIdentityGuard(t *testing.T) {
 	require.Equal(t, "fake", after.Provider)
 	require.Equal(t, "model-a", after.Model)
 	require.Equal(t, swapDim, after.Dimensions)
+}
+
+// TestProbeCorpusDim_ErrorIsNotEmpty guards the startup probe: a failing probe must
+// return an error rather than read as an empty corpus (which would let the guard
+// adopt a new embedding provider over a populated one), and a populated corpus
+// reports its dimension.
+func TestProbeCorpusDim_ErrorIsNotEmpty(t *testing.T) {
+	db := openSwapPG(t)
+	td := database.TenantColumnDefaults{}
+	require.NoError(t, database.Migrate(db, "fake", "fake", swapDim, td, database.BaselineGlobalConfigDefaults()))
+
+	cleanupVec := seedSwapVector(t, db)
+	t.Cleanup(cleanupVec)
+
+	dim, err := database.ProbeCorpusDim(db)
+	require.NoError(t, err)
+	require.Equal(t, swapDim, dim)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = database.ProbeCorpusDim(db.WithContext(ctx))
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A fresh database has no sections table: the probe reports an empty corpus (0)
+// without erroring or aborting the transaction. An empty schema inside a rolled-back
+// transaction stands in for the fresh database.
+func TestProbeCorpusDim_FreshDatabaseIsEmpty(t *testing.T) {
+	db := openSwapPG(t)
+	errRollback := errors.New("rollback")
+	err := db.Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, tx.Exec("CREATE SCHEMA probe_fresh").Error)
+		require.NoError(t, tx.Exec("SET LOCAL search_path = probe_fresh").Error)
+		dim, err := database.ProbeCorpusDim(tx)
+		require.NoError(t, err)
+		require.Zero(t, dim)
+		return errRollback
+	})
+	require.ErrorIs(t, err, errRollback)
 }

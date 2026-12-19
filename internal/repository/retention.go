@@ -2,7 +2,9 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -123,15 +125,26 @@ func (r *RetentionRepository) DeleteExpiredCold(ctx context.Context, tenantID uu
 		return nil, err
 	}
 	deleted := make([]RetentionDeletion, 0, len(candidates))
+	var failures []error
 	for _, c := range candidates {
 		evicted, err := r.evict(ctx, tenantID, c, cutoffs[c.DocType])
 		if err != nil {
-			return deleted, fmt.Errorf("retention evict %s: %w", c.Path, err)
+			if ctx.Err() != nil {
+				return deleted, ctx.Err()
+			}
+			// One failing doc must not block the tenant's remaining candidates.
+			slog.Warn("retention evict failed; continuing", "tenant_id", tenantID, "path", c.Path, "error", err)
+			failures = append(failures, fmt.Errorf("evict %s: %w", c.Path, err))
+			continue
 		}
 		if !evicted {
 			continue
 		}
 		deleted = append(deleted, RetentionDeletion(c))
+	}
+	// Every candidate failing points at a systemic fault, so surface it.
+	if len(failures) > 0 && len(failures) == len(candidates) {
+		return deleted, errors.Join(failures...)
 	}
 	return deleted, nil
 }
@@ -155,7 +168,7 @@ func (r *RetentionRepository) evict(ctx context.Context, tenantID uuid.UUID, c R
 		if still == 0 {
 			return nil
 		}
-		if err := NewSectionRepository(tx).DeleteByDocumentID(ctx, c.ID); err != nil {
+		if err := NewSectionRepository(tx).DeleteByDocumentID(ctx, tenantID, c.ID); err != nil {
 			return fmt.Errorf("delete sections: %w", err)
 		}
 		if err := NewDocumentRepository(tx).Delete(ctx, tenantID, c.ID); err != nil {
@@ -184,15 +197,10 @@ type ArchiveResult struct {
 	Path    string
 }
 
-// archiveCandidateSQL selects a tenant's non-prunable docs with no fresh section
-// left: every section is flagged and past flagged_at + grace (the EXISTS clause
-// requires at least one such section, so a section-less doc is never a candidate).
-const archiveCandidateSQL = `
-	SELECT d.id, d.doc_type, d.category, d.subcategory, d.slug
-	FROM documents d
-	WHERE d.tenant_id = ?
-	  AND d.doc_type = ?
-	  AND d.archived_at IS NULL
+// archiveEligibleCond is the archive predicate over documents aliased d: unarchived,
+// unpinned, with at least one section past flagged_at + grace and none fresh. It takes
+// two grace-days arguments.
+const archiveEligibleCond = `d.archived_at IS NULL
 	  AND d.pinned = false
 	  AND EXISTS (
 		SELECT 1 FROM sections s
@@ -204,8 +212,25 @@ const archiveCandidateSQL = `
 		SELECT 1 FROM sections s
 		WHERE s.document_id = d.id
 		  AND (s.flagged_at IS NULL OR s.flagged_at + make_interval(days => ?) > NOW())
-	  )
+	  )`
+
+// archiveCandidateSQL selects a tenant's non-prunable docs with no fresh section
+// left: every section is flagged and past flagged_at + grace (the EXISTS clause
+// requires at least one such section, so a section-less doc is never a candidate).
+const archiveCandidateSQL = `
+	SELECT d.id, d.doc_type, d.category, d.subcategory, d.slug
+	FROM documents d
+	WHERE d.tenant_id = ?
+	  AND d.doc_type = ?
+	  AND ` + archiveEligibleCond + `
 	ORDER BY d.created_at ASC
+`
+
+// stillArchivableSQL re-runs the archive predicate for one locked document.
+const stillArchivableSQL = `
+	SELECT count(*) FROM documents d
+	WHERE d.id = ? AND d.tenant_id = ?
+	  AND ` + archiveEligibleCond + `
 `
 
 // ArchiveCandidates returns the tenant's archive candidates per archiveCandidateSQL.
@@ -248,24 +273,46 @@ func (r *RetentionRepository) ArchiveExpiredStale(ctx context.Context, tenantID 
 		return nil, err
 	}
 	archived := make([]ArchiveResult, 0, len(candidates))
+	var failures []error
 	for _, c := range candidates {
-		ok, err := r.archiveOne(ctx, tenantID, c)
+		ok, err := r.archiveOne(ctx, tenantID, c, cutoffs[c.DocType])
 		if err != nil {
-			return archived, fmt.Errorf("archive %s: %w", c.Path, err)
+			if ctx.Err() != nil {
+				return archived, ctx.Err()
+			}
+			// One failing doc must not block the tenant's remaining candidates.
+			slog.Warn("retention archive failed; continuing", "tenant_id", tenantID, "path", c.Path, "error", err)
+			failures = append(failures, fmt.Errorf("archive %s: %w", c.Path, err))
+			continue
 		}
 		if ok {
 			archived = append(archived, c)
 		}
 	}
+	// Every candidate failing points at a systemic fault, so surface it.
+	if len(failures) > 0 && len(failures) == len(candidates) {
+		return archived, errors.Join(failures...)
+	}
 	return archived, nil
 }
 
 // archiveOne archives one document and records a deletion_events audit row (reason
-// stale, ArchivedAt set to mark content preserved) in a single transaction. The
-// ArchiveByID guard makes it idempotent: a raced archive is a 0-row no-op, skipped.
-func (r *RetentionRepository) archiveOne(ctx context.Context, tenantID uuid.UUID, c ArchiveResult) (bool, error) {
+// stale, ArchivedAt set to mark content preserved) in a single transaction. It locks
+// the document and re-checks eligibility first, so a doc pinned, re-verified or
+// archived since selection is skipped.
+func (r *RetentionRepository) archiveOne(ctx context.Context, tenantID uuid.UUID, c ArchiveResult, days int) (bool, error) {
 	var archived bool
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := NewDocumentRepository(tx).LockByID(ctx, c.ID); err != nil {
+			return fmt.Errorf("lock document: %w", err)
+		}
+		var still int64
+		if err := tx.WithContext(ctx).Raw(stillArchivableSQL, c.ID, tenantID, days, days).Scan(&still).Error; err != nil {
+			return fmt.Errorf("recheck candidate: %w", err)
+		}
+		if still == 0 {
+			return nil
+		}
 		n, aerr := NewDocumentRepository(tx).ArchiveByID(ctx, c.ID, models.ArchiveReasonStale)
 		if aerr != nil {
 			return fmt.Errorf("archive document: %w", aerr)

@@ -12,6 +12,7 @@ import (
 	"github.com/lib/pq"
 	"github.com/pgvector/pgvector-go"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
@@ -588,14 +589,21 @@ func (r *SectionRepository) GetRelated(ctx context.Context, tenantIDs []uuid.UUI
 	return results, nil
 }
 
-func (r *SectionRepository) DeleteByDocumentID(ctx context.Context, docID uuid.UUID) error {
-	return r.db.WithContext(ctx).Where("document_id = ?", docID).Delete(&models.Section{}).Error
+func (r *SectionRepository) DeleteByDocumentID(ctx context.Context, tenantID, docID uuid.UUID) error {
+	return r.db.WithContext(ctx).
+		Where("document_id = ? AND "+sectionOwnedBy, docID, tenantID).
+		Delete(&models.Section{}).Error
 }
 
-// Delete removes one section by id, returning rows-affected so the caller can
-// map 0 -> ErrNotFound. Scope is gated upstream by GetByID.
-func (r *SectionRepository) Delete(ctx context.Context, id uuid.UUID) (int64, error) {
-	result := r.db.WithContext(ctx).Delete(&models.Section{}, id)
+// sectionOwnedBy restricts a section write to documents of one tenant (one arg).
+const sectionOwnedBy = `document_id IN (SELECT id FROM documents WHERE tenant_id = ?)`
+
+// Delete removes one section of the tenant's documents, returning rows-affected so
+// the caller can map 0 -> ErrNotFound.
+func (r *SectionRepository) Delete(ctx context.Context, tenantID, id uuid.UUID) (int64, error) {
+	result := r.db.WithContext(ctx).
+		Where("id = ? AND "+sectionOwnedBy, id, tenantID).
+		Delete(&models.Section{})
 	return result.RowsAffected, result.Error
 }
 
@@ -634,25 +642,49 @@ func (r *SectionRepository) ListByDocumentID(ctx context.Context, docID uuid.UUI
 
 // UpdateSectionContent replaces one section's content, writing the embedding when
 // withEmbed is set and NULLing it otherwise (embed=false doc_types).
-func (r *SectionRepository) UpdateSectionContent(ctx context.Context, id uuid.UUID, content string, embedding pgvector.Vector, withEmbed bool) error {
+func (r *SectionRepository) UpdateSectionContent(ctx context.Context, tenantID, id uuid.UUID, content string, embedding pgvector.Vector, withEmbed bool) error {
 	updates := map[string]any{"content": content, "updated_at": time.Now()}
 	if withEmbed {
 		updates["embedding"] = embedding
 	} else {
 		updates["embedding"] = nil
 	}
-	return r.db.WithContext(ctx).Model(&models.Section{ID: id}).Updates(updates).Error
+	res := r.db.WithContext(ctx).Model(&models.Section{}).
+		Where("id = ? AND "+sectionOwnedBy, id, tenantID).Updates(updates)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("%w: section %s", apperr.ErrNotFound, id)
+	}
+	return nil
 }
 
-func (r *SectionRepository) Update(ctx context.Context, section *models.Section) error {
-	return r.db.WithContext(ctx).Save(section).Error
+func (r *SectionRepository) Update(ctx context.Context, tenantID uuid.UUID, section *models.Section) error {
+	return r.saveScoped(ctx, tenantID, section)
 }
 
 // UpdateOmitEmbedding saves a section's columns EXCEPT embedding, leaving the
 // stored vector untouched (NULL for embed=false doc_types like prompts, whose
 // zero-value would otherwise serialize to an invalid '[]' and surface in search).
-func (r *SectionRepository) UpdateOmitEmbedding(ctx context.Context, section *models.Section) error {
-	return r.db.WithContext(ctx).Omit("Embedding").Save(section).Error
+func (r *SectionRepository) UpdateOmitEmbedding(ctx context.Context, tenantID uuid.UUID, section *models.Section) error {
+	return r.saveScoped(ctx, tenantID, section, "Embedding")
+}
+
+// saveScoped writes every column of an existing section except omit, only when its
+// document belongs to tenantID; 0 rows is ErrNotFound. Unlike gorm's Save it never
+// inserts and never cascades to the Document association.
+func (r *SectionRepository) saveScoped(ctx context.Context, tenantID uuid.UUID, section *models.Section, omit ...string) error {
+	res := r.db.WithContext(ctx).Model(&models.Section{}).
+		Where("id = ? AND "+sectionOwnedBy, section.ID, tenantID).
+		Select("*").Omit(append(omit, clause.Associations)...).Updates(section)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("%w: section %s", apperr.ErrNotFound, section.ID)
+	}
+	return nil
 }
 
 // GetByID resolves a section within the tenant's read set plus any individually

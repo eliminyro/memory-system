@@ -86,7 +86,7 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 			if err := txDocs.TouchWritten(ctx, tid, doc.ID); err != nil {
 				return fmt.Errorf("touch document: %w", err)
 			}
-			finalSections, err = writeSections(ctx, txSections, mode, policy.Embed, existingSections, incoming, doc.ID)
+			finalSections, err = writeSections(ctx, txSections, doc.TenantID, mode, policy.Embed, existingSections, incoming, doc.ID)
 			return err
 		}
 		incoming[0].DocumentID = doc.ID
@@ -192,43 +192,42 @@ func (s *MemoryService) SetDocTypePolicy(ctx context.Context, patch models.DocTy
 	if _, ok := models.ValidDocTypes[patch.DocType]; !ok {
 		return fmt.Errorf("%w: unknown doc_type %q", apperr.ErrInvalidInput, patch.DocType)
 	}
-	rows, err := s.thresholds.Rows(ctx)
-	if err != nil {
-		return err
-	}
-	// Overlay the patch onto the existing row (or a fresh one), so unspecified
-	// fields keep their stored value rather than resetting to NULL.
-	row := models.DocTypePolicy{DocType: patch.DocType}
-	for _, r := range rows {
-		if r.DocType == patch.DocType {
-			row = r
-			break
+	err := s.thresholds.Patch(ctx, func(rows []models.DocTypePolicy) (models.DocTypePolicy, error) {
+		// Overlay the patch onto the existing row (or a fresh one), so unspecified
+		// fields keep their stored value rather than resetting to NULL.
+		row := models.DocTypePolicy{DocType: patch.DocType}
+		for _, r := range rows {
+			if r.DocType == patch.DocType {
+				row = r
+				break
+			}
 		}
-	}
-	applyPolicyPatch(&row, patch)
+		applyPolicyPatch(&row, patch)
 
-	merged := make([]models.DocTypePolicy, 0, len(rows)+1)
-	replaced := false
-	for _, r := range rows {
-		if r.DocType == patch.DocType {
-			merged, replaced = append(merged, row), true
-		} else {
-			merged = append(merged, r)
+		merged := make([]models.DocTypePolicy, 0, len(rows)+1)
+		replaced := false
+		for _, r := range rows {
+			if r.DocType == patch.DocType {
+				merged, replaced = append(merged, row), true
+			} else {
+				merged = append(merged, r)
+			}
 		}
-	}
-	if !replaced {
-		merged = append(merged, row)
-	}
-	eff, err := models.ResolveDocTypePolicies(merged)
+		if !replaced {
+			merged = append(merged, row)
+		}
+		eff, err := models.ResolveDocTypePolicies(merged)
+		if err != nil {
+			return row, fmt.Errorf("%w: %s", apperr.ErrInvalidInput, err)
+		}
+		for dt, p := range eff {
+			if err := models.ValidateEffective(dt, p); err != nil {
+				return row, fmt.Errorf("%w: %s", apperr.ErrInvalidInput, err)
+			}
+		}
+		return row, nil
+	})
 	if err != nil {
-		return fmt.Errorf("%w: %s", apperr.ErrInvalidInput, err)
-	}
-	for dt, p := range eff {
-		if err := models.ValidateEffective(dt, p); err != nil {
-			return fmt.Errorf("%w: %s", apperr.ErrInvalidInput, err)
-		}
-	}
-	if err := s.thresholds.Upsert(ctx, row); err != nil {
 		return err
 	}
 	if err := s.thresholds.Recompute(ctx); err != nil {
@@ -383,7 +382,7 @@ func headingKey(h *string) string {
 // writeSections applies write_mode to an existing document's sections: replace
 // deletes then inserts; merge_sections upserts by heading; append_only rejects a
 // collision. Returns the final ordered section slice for the response.
-func writeSections(ctx context.Context, txSections *repository.SectionRepository, mode models.WriteMode, embed bool, existing, incoming []models.Section, docID uuid.UUID) ([]models.Section, error) {
+func writeSections(ctx context.Context, txSections *repository.SectionRepository, tenantID uuid.UUID, mode models.WriteMode, embed bool, existing, incoming []models.Section, docID uuid.UUID) ([]models.Section, error) {
 	insert := func(secs []models.Section) error {
 		for i := range secs {
 			secs[i].DocumentID = docID
@@ -395,7 +394,7 @@ func writeSections(ctx context.Context, txSections *repository.SectionRepository
 	}
 
 	if mode == models.WriteModeReplace || mode == "" {
-		if err := txSections.DeleteByDocumentID(ctx, docID); err != nil {
+		if err := txSections.DeleteByDocumentID(ctx, tenantID, docID); err != nil {
 			return nil, fmt.Errorf("delete old sections: %w", err)
 		}
 		if err := insert(incoming); err != nil {
@@ -429,7 +428,7 @@ func writeSections(ctx context.Context, txSections *repository.SectionRepository
 			}
 			e := grp[idx]
 			consumed[k] = idx + 1
-			if err := txSections.UpdateSectionContent(ctx, e.ID, in.Content, in.Embedding, embed); err != nil {
+			if err := txSections.UpdateSectionContent(ctx, tenantID, e.ID, in.Content, in.Embedding, embed); err != nil {
 				return nil, fmt.Errorf("update section: %w", err)
 			}
 			e.Content, e.Embedding = in.Content, in.Embedding

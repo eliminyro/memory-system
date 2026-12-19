@@ -1588,7 +1588,7 @@ func (s *MemoryService) StoreDocumentScoped(
 				return fmt.Errorf("save document: %w", err)
 			}
 			// 7. Write mode.
-			finalSections, err = writeSections(ctx, txSections, policy.WriteMode, policy.Embed, existingSections, sectionModels, doc.ID)
+			finalSections, err = writeSections(ctx, txSections, doc.TenantID, policy.WriteMode, policy.Embed, existingSections, sectionModels, doc.ID)
 			if err != nil {
 				return err
 			}
@@ -1825,12 +1825,32 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 		// zero-value vector as an invalid '[]'.
 		var updateErr error
 		if embed {
-			updateErr = txSections.Update(ctx, section)
+			updateErr = txSections.Update(ctx, ownerTID, section)
 		} else {
-			updateErr = txSections.UpdateOmitEmbedding(ctx, section)
+			updateErr = txSections.UpdateOmitEmbedding(ctx, ownerTID, section)
 		}
 		if updateErr != nil {
 			return fmt.Errorf("update section: %w", updateErr)
+		}
+
+		txDocs := repository.NewDocumentRepository(tx)
+		// verified=true resets the freshness clock in the same transaction: stamp,
+		// clear the needs-verification flag and revive an archived doc back to hot.
+		if verified {
+			if err := txSections.MarkVerified(ctx, tid, sectionID, guest...); err != nil {
+				return fmt.Errorf("verify section: %w", err)
+			}
+			if err := txSections.ClearSectionFlag(ctx, sectionID); err != nil {
+				return fmt.Errorf("clear section flag: %w", err)
+			}
+			if _, err := txDocs.UnarchiveByID(ctx, section.DocumentID); err != nil {
+				return fmt.Errorf("unarchive document: %w", err)
+			}
+		}
+		// The section row carries the edit, so the document would otherwise look
+		// unchanged to anything polling updated_at to decide whether to re-read.
+		if err := txDocs.TouchUpdated(ctx, ownerTID, section.DocumentID); err != nil {
+			return fmt.Errorf("touch document: %w", err)
 		}
 		return nil
 	})
@@ -1853,13 +1873,7 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 		})
 	}
 
-	// verified=true resets the freshness clock in the same call — reuse the
-	// mark_verified stamp + audit + verify-event path (no extra authz: the write
-	// this call already passed is a stronger right than verifying).
 	if verified {
-		if err := s.sections.MarkVerified(ctx, tid, sectionID, guest...); err != nil {
-			return nil, fmt.Errorf("verify section: %w", err)
-		}
 		now := time.Now()
 		section.VerifiedAt = &now
 		secID := sectionID
@@ -1871,15 +1885,6 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 			Reason:       "section verified on update",
 		})
 		s.recordVerify(ctx, tid, section.DocumentID)
-		// Re-verifying clears the flag and revives an archived doc back to hot.
-		s.clearSectionFlag(ctx, sectionID)
-		s.reviveDocument(ctx, section.DocumentID)
-	}
-
-	// The section row carries the edit, so the document would otherwise look
-	// unchanged to anything polling updated_at to decide whether to re-read.
-	if err := s.docs.TouchUpdated(ctx, ownerTID, section.DocumentID); err != nil {
-		return nil, fmt.Errorf("touch document: %w", err)
 	}
 
 	// A content change to this doc flags every document that depends_on it.
@@ -1997,7 +2002,7 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 			beforeSnap = docBeforeSnapshot(doc)
 		}
 
-		if err := txSections.DeleteByDocumentID(ctx, doc.ID); err != nil {
+		if err := txSections.DeleteByDocumentID(ctx, doc.TenantID, doc.ID); err != nil {
 			return fmt.Errorf("delete sections: %w", err)
 		}
 		if err := txDocs.Delete(ctx, doc.TenantID, doc.ID); err != nil {
@@ -2067,7 +2072,7 @@ func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, ov
 			beforeSnap = docBeforeSnapshot(locked)
 		}
 
-		if err := txSections.DeleteByDocumentID(ctx, doc.ID); err != nil {
+		if err := txSections.DeleteByDocumentID(ctx, doc.TenantID, doc.ID); err != nil {
 			return fmt.Errorf("delete sections: %w", err)
 		}
 		if err := txDocs.Delete(ctx, doc.TenantID, doc.ID); err != nil {
@@ -2142,7 +2147,7 @@ func (s *MemoryService) DeleteSection(ctx context.Context, sectionID uuid.UUID, 
 			return fmt.Errorf("lock document: %w", err)
 		}
 
-		rows, err := txSections.Delete(ctx, sectionID)
+		rows, err := txSections.Delete(ctx, docTenant, sectionID)
 		if err != nil {
 			return fmt.Errorf("delete section: %w", err)
 		}
@@ -3515,45 +3520,44 @@ func (s *MemoryService) applyTenantPatch(ctx context.Context, id uuid.UUID, fiel
 			return nil, fmt.Errorf("%w: self_service_policy must be open, admin_only, or inherit", apperr.ErrInvalidInput)
 		}
 	}
-	tenant, err := s.tenants.GetByID(ctx, id)
+	tenant, err := s.tenants.Patch(ctx, id, func(tenant *models.Tenant) error {
+		if fields.Name != nil {
+			tenant.Name = *fields.Name
+		}
+		if fields.Type != nil {
+			tenant.Type = *fields.Type
+		}
+		if fields.DuplicateGuard != nil {
+			tenant.DuplicateGuard = *fields.DuplicateGuard
+		}
+		if fields.ClearDuplicateThreshold {
+			tenant.DuplicateThreshold = nil // clear override -> inherit global default
+		} else if fields.DuplicateThreshold != nil {
+			v := *fields.DuplicateThreshold
+			if v <= 0 || v > 1 {
+				return fmt.Errorf("%w: duplicate_threshold must be in (0, 1]", apperr.ErrInvalidInput)
+			}
+			tenant.DuplicateThreshold = &v
+		}
+		if fields.CleanupScanEnabled != nil {
+			tenant.CleanupScanEnabled = *fields.CleanupScanEnabled
+		}
+		if fields.MetricsEnabled != nil {
+			tenant.MetricsEnabled = *fields.MetricsEnabled
+		}
+		if fields.SelfServicePolicy != nil {
+			// "inherit" clears the override to NULL; Save persists a nil pointer as NULL.
+			if *fields.SelfServicePolicy == "inherit" {
+				tenant.SelfServicePolicy = nil
+			} else {
+				v := *fields.SelfServicePolicy
+				tenant.SelfServicePolicy = &v
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	if fields.Name != nil {
-		tenant.Name = *fields.Name
-	}
-	if fields.Type != nil {
-		tenant.Type = *fields.Type
-	}
-	if fields.DuplicateGuard != nil {
-		tenant.DuplicateGuard = *fields.DuplicateGuard
-	}
-	if fields.ClearDuplicateThreshold {
-		tenant.DuplicateThreshold = nil // clear override -> inherit global default
-	} else if fields.DuplicateThreshold != nil {
-		v := *fields.DuplicateThreshold
-		if v <= 0 || v > 1 {
-			return nil, fmt.Errorf("%w: duplicate_threshold must be in (0, 1]", apperr.ErrInvalidInput)
-		}
-		tenant.DuplicateThreshold = &v
-	}
-	if fields.CleanupScanEnabled != nil {
-		tenant.CleanupScanEnabled = *fields.CleanupScanEnabled
-	}
-	if fields.MetricsEnabled != nil {
-		tenant.MetricsEnabled = *fields.MetricsEnabled
-	}
-	if fields.SelfServicePolicy != nil {
-		// "inherit" clears the override to NULL; Save persists a nil pointer as NULL.
-		if *fields.SelfServicePolicy == "inherit" {
-			tenant.SelfServicePolicy = nil
-		} else {
-			v := *fields.SelfServicePolicy
-			tenant.SelfServicePolicy = &v
-		}
-	}
-	if err := s.tenants.Update(ctx, tenant); err != nil {
-		return nil, fmt.Errorf("update tenant: %w", err)
 	}
 	return tenant, nil
 }
@@ -3980,7 +3984,7 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 			// Purge the tombstone's content (sections + embeddings + FTS) in the same
 			// tx as the archive; idempotent (deletes 0 when already purged).
 			txSections := repository.NewSectionRepository(tx)
-			if derr := txSections.DeleteByDocumentID(ctx, targetID); derr != nil {
+			if derr := txSections.DeleteByDocumentID(ctx, target.TenantID, targetID); derr != nil {
 				return derr
 			}
 		}
