@@ -55,13 +55,13 @@ func TestReadScope_AdminCrossTenantReadAudited(t *testing.T) {
 
 	// Admin (home tenant A, no membership in B) narrows the read to tenant B.
 	_, err := f.svc.Search(ctxFor(f.tenantA, f.admin), "some body text",
-		nil, nil, nil, 5, false, "", &f.tenantB, false)
+		nil, nil, nil, 5, false, "", &f.tenantB, false, false)
 	require.NoError(t, err)
 	require.Equal(t, before+1, crossReads(), "admin cross-tenant read must be audited")
 
 	// A same-tenant read (member, no override) writes no cross_tenant_read row.
 	_, err = f.svc.Search(ctxFor(f.tenantA, f.subjA), "some body text",
-		nil, nil, nil, 5, false, "", nil, false)
+		nil, nil, nil, 5, false, "", nil, false, false)
 	require.NoError(t, err)
 	require.Equal(t, before+1, crossReads(), "same-tenant read must not be audited")
 }

@@ -919,7 +919,7 @@ const MaxQueryLen = 10_000
 
 // Search performs hybrid semantic + keyword search, applying staleness filter.
 // When forceRead is true, Reason is required and the override is audited.
-func (s *MemoryService) Search(ctx context.Context, query string, category, subcategory, docType *string, limit int, forceRead bool, reason string, overrideID *uuid.UUID, snippet bool) ([]repository.SearchResult, error) {
+func (s *MemoryService) Search(ctx context.Context, query string, category, subcategory, docType *string, limit int, forceRead bool, reason string, overrideID *uuid.UUID, snippet, followLinks bool) ([]repository.SearchResult, error) {
 	if forceRead && strings.TrimSpace(reason) == "" {
 		return nil, fmt.Errorf("%w: reason is required when force_read=true", apperr.ErrInvalidInput)
 	}
@@ -961,6 +961,9 @@ func (s *MemoryService) Search(ctx context.Context, query string, category, subc
 	}
 	// Thin hot pool -> a cold (archived) pass appends dormant hits after it.
 	results = s.appendDormant(ctx, params, results)
+	if followLinks {
+		results = append(results, s.linkedResults(ctx, params, results)...)
+	}
 	// Label each result by its owning tenant, overlay the content/event
 	// needs-verification status, then the advisory time-to-archive warning.
 	s.labelResultTenants(ctx, results)
@@ -983,6 +986,53 @@ func (s *MemoryService) Search(ctx context.Context, query string, category, subc
 		s.recordEvents(ctx, accessEvents(results))
 	}
 	return results, nil
+}
+
+// followLinkTypes are the edge types follow_links traverses; supersedes and
+// continues_from are deliberately left out.
+var followLinkTypes = []string{models.EdgeRelatesTo, models.EdgeDerivedFrom, models.EdgeIncludes, models.EdgeDependsOn}
+
+// maxLinkSeeds bounds how many top direct hits follow_links expands.
+const maxLinkSeeds = 5
+
+// linkedResults returns documents one edge away from the top direct hits, reusing
+// the request's read scope and filters. Dormant hits do not seed. No-op without edges; best-effort on error.
+func (s *MemoryService) linkedResults(ctx context.Context, params repository.SearchParams, direct []repository.SearchResult) []repository.SearchResult {
+	if s.edges == nil || len(direct) == 0 {
+		return nil
+	}
+	seen := make(map[uuid.UUID]struct{}, len(direct))
+	var seeds []uuid.UUID
+	exclude := make([]uuid.UUID, 0, len(direct))
+	for i := range direct {
+		id := direct[i].DocumentID
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		exclude = append(exclude, id)
+		if !direct[i].Dormant && len(seeds) < min(params.Limit, maxLinkSeeds) {
+			seeds = append(seeds, id)
+		}
+	}
+	linked, err := s.sections.LinkedSections(ctx, repository.LinkParams{
+		TenantIDs:      params.TenantIDs,
+		GuestDocIDs:    params.GuestDocIDs,
+		SeedDocIDs:     seeds,
+		ExcludeDocIDs:  exclude,
+		EdgeTypes:      followLinkTypes,
+		Embedding:      params.Embedding,
+		Category:       params.Category,
+		Subcategory:    params.Subcategory,
+		DocType:        params.DocType,
+		HiddenDocTypes: params.HiddenDocTypes,
+		Limit:          params.Limit,
+	})
+	if err != nil {
+		slog.Default().Warn("follow_links expansion failed", "error", err)
+		return nil
+	}
+	return linked
 }
 
 // appendDormant runs the cold (archived) fallback pass when the hot pool answered

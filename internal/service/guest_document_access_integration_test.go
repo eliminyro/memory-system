@@ -45,7 +45,7 @@ func TestGuestDocumentAccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, sharedID, byID.ID)
 
-	results, err := f.svc.Search(guestCtx, token, nil, nil, nil, 20, false, "", nil, true)
+	results, err := f.svc.Search(guestCtx, token, nil, nil, nil, 20, false, "", nil, true, false)
 	require.NoError(t, err)
 	var foundShared bool
 	for _, r := range results {
