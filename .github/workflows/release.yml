@@ -160,25 +160,6 @@ jobs:
         id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      # Persists the Dockerfile's go build/module cache mounts across runners.
-      - name: Cache Go build mounts
-        id: gocache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: gocache-image
-          key: gocache-image-${{ github.sha }}
-          restore-keys: gocache-image-
-
-      - name: Inject Go build mounts into BuildKit
-        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
-        with:
-          builder: ${{ steps.buildx.outputs.name }}
-          cache-map: |
-            {
-              "gocache-image/go-build": "/root/.cache/go-build",
-              "gocache-image/mod": "/go/pkg/mod"
-            }
-
       - name: Build and push multi-arch image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -249,25 +230,6 @@ jobs:
         id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      # Persists the Dockerfile's go build/module cache mounts across runners.
-      - name: Cache Go build mounts
-        id: gocache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: gocache-bench
-          key: gocache-bench-${{ github.sha }}
-          restore-keys: gocache-bench-
-
-      - name: Inject Go build mounts into BuildKit
-        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
-        with:
-          builder: ${{ steps.buildx.outputs.name }}
-          cache-map: |
-            {
-              "gocache-bench/go-build": "/root/.cache/go-build",
-              "gocache-bench/mod": "/go/pkg/mod"
-            }
-
       # Bench image (Dockerfile.bench): the release server binary PLUS the
       # /longmemeval retrieval-benchmark harness, for on-demand in-cluster runs.
       # amd64-only (it only ever runs on the cluster); same code as this release.
@@ -305,7 +267,18 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      # Saved after every release (key changes per commit), so the next release
+      # recompiles only changed packages for all four targets.
+      - name: Cache Go build and modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: release-gocache-${{ github.sha }}
+          restore-keys: release-gocache-
 
       - name: Download release notes
         if: needs.prepare.outputs.has_notes == 'true'
