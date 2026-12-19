@@ -1,43 +1,39 @@
 package authletas
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
 
-func TestParseMasterKey_MissingEnvErrors(t *testing.T) {
-	if _, err := parseMasterKey(""); err == nil {
-		t.Fatal("expected error for empty AUTHLET_MASTER_KEY")
-	} else if !strings.Contains(err.Error(), "AUTHLET_MASTER_KEY") {
-		t.Fatalf("err should reference env var, got: %v", err)
+func TestParseMasterKey(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		wantErr string // substring; empty means valid
+	}{
+		{"empty", "", "AUTHLET_MASTER_KEY"},
+		{"bad hex", "zz", "hex"},
+		{"4 bytes", "deadbeef", "32 bytes"},
+		{"31 bytes", strings.Repeat("41", 31), "32 bytes"},
+		{"33 bytes", strings.Repeat("41", 33), "32 bytes"},
+		{"32 bytes", strings.Repeat("41", 32), ""},
 	}
-}
-
-func TestParseMasterKey_BadHexErrors(t *testing.T) {
-	// "zz" is not valid hex.
-	if _, err := parseMasterKey("zz"); err == nil {
-		t.Fatal("expected error for malformed hex")
-	} else if !strings.Contains(err.Error(), "hex") {
-		t.Fatalf("err should mention hex, got: %v", err)
-	}
-}
-
-func TestParseMasterKey_WrongSizeErrors(t *testing.T) {
-	// "deadbeef" decodes to 4 bytes, not 32.
-	if _, err := parseMasterKey("deadbeef"); err == nil {
-		t.Fatal("expected error for 4-byte decoded key")
-	} else if !strings.Contains(err.Error(), "32 bytes") {
-		t.Fatalf("err should mention 32-byte requirement, got: %v", err)
-	}
-}
-
-func TestParseMasterKey_AcceptsValidKey(t *testing.T) {
-	// 32 bytes of 0x41 ('A') hex-encoded — "41" × 32 = 64 hex chars.
-	k, err := parseMasterKey(strings.Repeat("41", 32))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(k) != 32 {
-		t.Fatalf("got %d bytes, want 32", len(k))
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			k, err := parseMasterKey(c.in)
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("err = %v, want it to contain %q", err, c.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !bytes.Equal(k, bytes.Repeat([]byte{0x41}, 32)) {
+				t.Fatalf("decoded key = %x, want 32 bytes of 0x41", k)
+			}
+		})
 	}
 }

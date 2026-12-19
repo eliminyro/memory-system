@@ -71,77 +71,51 @@ func grantReq(method, path, body string) *http.Request {
 	return httptest.NewRequest(method, path, strings.NewReader(body))
 }
 
-// TestACLGrantTenant_BadRelation proves a relation outside {viewer, member,
-// manager} is rejected 400. Relation validation now lives solely in the
-// service (which returns apperr.ErrInvalidRelation); the handler delegates and
-// writeErr maps that distinct sentinel to 400 (design.md §7).
-func TestACLGrantTenant_BadRelation(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: relation must be viewer, member, or manager", apperr.ErrInvalidRelation)}
-	h := &aclAPIHandler{memory: fake}
-	tid := uuid.New()
-
-	req := grantReq(http.MethodPost, "/tenants/"+tid.String()+"/grants", `{"email":"a@example.com","relation":"owner"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+// TestACLErrorMapping proves each service error sentinel on an ACL route maps
+// to its HTTP status. A relation is passed through to the service unchanged, so
+// a ceiling denial (403) is never reported as a bad relation (400).
+func TestACLErrorMapping(t *testing.T) {
+	tid, did := uuid.NewString(), uuid.NewString()
+	tenantBody := func(rel string) string { return `{"email":"a@example.com","relation":"` + rel + `"}` }
+	tests := []struct {
+		name         string
+		method, path string
+		body         string
+		fake         *fakeACLService
+		wantStatus   int
+		wantRelation string
+	}{
+		{"tenant bad relation", http.MethodPost, "/tenants/" + tid + "/grants", tenantBody("owner"),
+			&fakeACLService{err: fmt.Errorf("%w: relation must be viewer, member, or manager", apperr.ErrInvalidRelation)}, http.StatusBadRequest, "owner"},
+		{"tenant not authorized", http.MethodPost, "/tenants/" + tid + "/grants", tenantBody("viewer"),
+			&fakeACLService{err: fmt.Errorf("%w: not authorized to grant viewer on tenant", apperr.ErrForbidden)}, http.StatusForbidden, ""},
+		{"tenant unknown email", http.MethodPost, "/tenants/" + tid + "/grants", `{"email":"ghost@example.com","relation":"member"}`,
+			&fakeACLService{err: fmt.Errorf("%w: no user mapping for ghost@example.com", apperr.ErrNotFound)}, http.StatusNotFound, ""},
+		{"manager cannot appoint manager", http.MethodPost, "/tenants/" + tid + "/grants", tenantBody("manager"),
+			&fakeACLService{err: fmt.Errorf("%w: not authorized to grant manager on tenant", apperr.ErrForbidden)}, http.StatusForbidden, "manager"},
+		{"tenant invalid input", http.MethodPost, "/tenants/" + tid + "/grants", tenantBody("viewer"),
+			&fakeACLService{err: fmt.Errorf("%w: cannot grant tenant-level access on a personal tenant", apperr.ErrInvalidInput)}, http.StatusBadRequest, ""},
+		{"document bad relation", http.MethodPost, "/documents/" + did + "/grants", tenantBody("manager"),
+			&fakeACLService{err: fmt.Errorf("%w: relation must be viewer or editor", apperr.ErrInvalidRelation)}, http.StatusBadRequest, ""},
+		{"document not authorized", http.MethodPost, "/documents/" + did + "/grants", tenantBody("editor"),
+			&fakeACLService{err: fmt.Errorf("%w: not authorized to manage document", apperr.ErrForbidden)}, http.StatusForbidden, ""},
+		{"list tenant grants not authorized", http.MethodGet, "/tenants/" + tid + "/grants", "",
+			&fakeACLService{tenantGrantErr: fmt.Errorf("%w: not authorized to list grants for tenant", apperr.ErrForbidden)}, http.StatusForbidden, ""},
+		{"list tenant grants unreadable tenant", http.MethodGet, "/tenants/" + tid + "/grants", "",
+			&fakeACLService{tenantGrantErr: fmt.Errorf("%w: tenant x", apperr.ErrNotFound)}, http.StatusNotFound, ""},
 	}
-	if fake.lastRelation != "owner" {
-		t.Errorf("handler must delegate the relation to the service, got %q", fake.lastRelation)
-	}
-}
-
-// TestACLGrantTenant_NotAuthorized proves a denial the caller can see (service
-// returns ErrForbidden) surfaces as 403.
-func TestACLGrantTenant_NotAuthorized(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to grant viewer on tenant", apperr.ErrForbidden)}
-	h := &aclAPIHandler{memory: fake}
-	tid := uuid.New()
-
-	req := grantReq(http.MethodPost, "/tenants/"+tid.String()+"/grants", `{"email":"a@example.com","relation":"viewer"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403; body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-// TestACLGrantTenant_UnknownEmail proves an unresolvable email (service
-// ErrNotFound) surfaces as 404.
-func TestACLGrantTenant_UnknownEmail(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: no user mapping for ghost@example.com", apperr.ErrNotFound)}
-	h := &aclAPIHandler{memory: fake}
-	tid := uuid.New()
-
-	req := grantReq(http.MethodPost, "/tenants/"+tid.String()+"/grants", `{"email":"ghost@example.com","relation":"member"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404; body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-// TestACLGrantTenant_ManagerCannotAppointManager proves the ceiling case
-// explicitly: a manager attempting to grant "manager" is a valid relation
-// value (so it reaches the service) but the service denies it (ErrForbidden),
-// and that must map to 403 (not 400) — the relation itself was well-formed.
-func TestACLGrantTenant_ManagerCannotAppointManager(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to grant manager on tenant", apperr.ErrForbidden)}
-	h := &aclAPIHandler{memory: fake}
-	tid := uuid.New()
-
-	req := grantReq(http.MethodPost, "/tenants/"+tid.String()+"/grants", `{"email":"a@example.com","relation":"manager"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403 (ceiling denial, not a bad-relation 400); body=%s", rec.Code, rec.Body.String())
-	}
-	if fake.lastRelation != "manager" {
-		t.Errorf("service should have been invoked with relation=manager, got %q", fake.lastRelation)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &aclAPIHandler{memory: tt.fake}
+			rec := httptest.NewRecorder()
+			h.mux().ServeHTTP(rec, grantReq(tt.method, tt.path, tt.body))
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.wantStatus, rec.Body.String())
+			}
+			if tt.wantRelation != "" && tt.fake.lastRelation != tt.wantRelation {
+				t.Errorf("service relation = %q, want %q", tt.fake.lastRelation, tt.wantRelation)
+			}
+		})
 	}
 }
 
@@ -175,101 +149,17 @@ func TestACLRevokeTenant_Success(t *testing.T) {
 	}
 }
 
-// TestACLGrantDocument_BadRelation proves the document surface's own relation
-// set (viewer/editor only) is enforced independently of the tenant set — the
-// service rejects "manager" with apperr.ErrInvalidRelation and the handler
-// maps it to 400.
-func TestACLGrantDocument_BadRelation(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: relation must be viewer or editor", apperr.ErrInvalidRelation)}
-	h := &aclAPIHandler{memory: fake}
-	did := uuid.New()
-
-	req := grantReq(http.MethodPost, "/documents/"+did.String()+"/grants", `{"email":"a@example.com","relation":"manager"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-// TestACLGrantDocument_NotAuthorized proves a caller who doesn't manage the
-// doc's owning tenant gets 403.
-func TestACLGrantDocument_NotAuthorized(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to manage document", apperr.ErrForbidden)}
-	h := &aclAPIHandler{memory: fake}
-	did := uuid.New()
-
-	req := grantReq(http.MethodPost, "/documents/"+did.String()+"/grants", `{"email":"a@example.com","relation":"editor"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403; body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-// TestACLListTenantGrants_NotAuthorized proves the list route also maps a
-// ceiling denial to 403.
-func TestACLListTenantGrants_NotAuthorized(t *testing.T) {
-	fake := &fakeACLService{tenantGrantErr: fmt.Errorf("%w: not authorized to list grants for tenant", apperr.ErrForbidden)}
-	h := &aclAPIHandler{memory: fake}
-	tid := uuid.New()
-
-	req := httptest.NewRequest(http.MethodGet, "/tenants/"+tid.String()+"/grants", nil)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403; body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-// TestACLGrantTenant_InvalidID / TestACLGrantDocument_InvalidID prove malformed
-// path ids are rejected 400 before any body decode or service call.
-func TestACLGrantTenant_InvalidID(t *testing.T) {
-	h := &aclAPIHandler{memory: &fakeACLService{}}
-	req := grantReq(http.MethodPost, "/tenants/not-a-uuid/grants", `{"email":"a@example.com","relation":"viewer"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", rec.Code)
-	}
-}
-
-func TestACLGrantDocument_InvalidID(t *testing.T) {
-	h := &aclAPIHandler{memory: &fakeACLService{}}
-	req := grantReq(http.MethodPost, "/documents/not-a-uuid/grants", `{"email":"a@example.com","relation":"viewer"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", rec.Code)
-	}
-}
-
-// Genuine bad input on an ACL route is 400 (it used to be reported as 403).
-func TestACLGrantTenant_InvalidInputIs400(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: cannot grant tenant-level access on a personal tenant", apperr.ErrInvalidInput)}
-	h := &aclAPIHandler{memory: fake}
-	req := grantReq(http.MethodPost, "/tenants/"+uuid.NewString()+"/grants", `{"email":"a@example.com","relation":"viewer"}`)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-// A caller who cannot see the tenant gets the same 404 as for a missing one.
-func TestACLListTenantGrants_UnreadableTenantIs404(t *testing.T) {
-	fake := &fakeACLService{tenantGrantErr: fmt.Errorf("%w: tenant x", apperr.ErrNotFound)}
-	h := &aclAPIHandler{memory: fake}
-	req := httptest.NewRequest(http.MethodGet, "/tenants/"+uuid.NewString()+"/grants", nil)
-	rec := httptest.NewRecorder()
-	h.mux().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404; body=%s", rec.Code, rec.Body.String())
+// Malformed path ids are rejected 400 before any body decode or service call.
+func TestACLGrant_InvalidID(t *testing.T) {
+	for _, path := range []string{"/tenants/not-a-uuid/grants", "/documents/not-a-uuid/grants"} {
+		t.Run(path, func(t *testing.T) {
+			h := &aclAPIHandler{memory: &fakeACLService{}}
+			rec := httptest.NewRecorder()
+			h.mux().ServeHTTP(rec, grantReq(http.MethodPost, path, `{"email":"a@example.com","relation":"viewer"}`))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+		})
 	}
 }
 

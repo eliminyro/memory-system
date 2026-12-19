@@ -65,28 +65,20 @@ func TestCanManageTenant(t *testing.T) {
 
 // --- Unknown-relation rejection: must reject before any database access. ---
 
-func TestGrantTenantAccessRejectsUnknownRelation(t *testing.T) {
+func TestAccessChangeRejectsUnknownRelation(t *testing.T) {
 	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	err := svc.GrantTenantAccess(auth.WithLocalAdmin(context.Background()), uuid.New(), "user@example.com", "owner")
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
-}
-
-func TestRevokeTenantAccessRejectsUnknownRelation(t *testing.T) {
-	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	err := svc.RevokeTenantAccess(auth.WithLocalAdmin(context.Background()), uuid.New(), "user@example.com", "owner")
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
-}
-
-func TestGrantDocumentAccessRejectsUnknownRelation(t *testing.T) {
-	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	err := svc.GrantDocumentAccess(auth.WithLocalAdmin(context.Background()), uuid.New(), "user@example.com", "commenter")
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
-}
-
-func TestRevokeDocumentAccessRejectsUnknownRelation(t *testing.T) {
-	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	err := svc.RevokeDocumentAccess(auth.WithLocalAdmin(context.Background()), uuid.New(), "user@example.com", "commenter")
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	admin := auth.WithLocalAdmin(context.Background())
+	cases := map[string]func() error{
+		"grant tenant":    func() error { return svc.GrantTenantAccess(admin, uuid.New(), "user@example.com", "owner") },
+		"revoke tenant":   func() error { return svc.RevokeTenantAccess(admin, uuid.New(), "user@example.com", "owner") },
+		"grant document":  func() error { return svc.GrantDocumentAccess(admin, uuid.New(), "user@example.com", "commenter") },
+		"revoke document": func() error { return svc.RevokeDocumentAccess(admin, uuid.New(), "user@example.com", "commenter") },
+	}
+	for name, call := range cases {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, call(), apperr.ErrInvalidInput)
+		})
+	}
 }
 
 // TestGrantTenantAccessCeilingDeniesBeforeTouchingDB proves the ceiling check
@@ -198,17 +190,21 @@ func TestWritableTenantsNoCandidates(t *testing.T) {
 	require.Empty(t, got)
 }
 
-func TestWritableTenantsSubjectlessReturnsEmpty(t *testing.T) {
-	svc := newACLNoDBSvc(authz.NewMemoryStore())
-	got, err := svc.WritableTenants(context.Background())
-	require.NoError(t, err)
-	require.Empty(t, got)
-}
-
-func TestWritableTenantsNoAuthzStoreReturnsEmpty(t *testing.T) {
-	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	ctx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: "x"})
-	got, err := svc.WritableTenants(ctx)
-	require.NoError(t, err)
-	require.Empty(t, got)
+// Fail closed: no subject, or no authz store, yields an empty list and no error.
+func TestWritableTenantsEmptyWhenNoSubjectOrStore(t *testing.T) {
+	user := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: "x"})
+	cases := map[string]struct {
+		svc *service.MemoryService
+		ctx context.Context
+	}{
+		"subjectless":    {newACLNoDBSvc(authz.NewMemoryStore()), context.Background()},
+		"no authz store": {service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil), user},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := c.svc.WritableTenants(c.ctx)
+			require.NoError(t, err)
+			require.Empty(t, got)
+		})
+	}
 }

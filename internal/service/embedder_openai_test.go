@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -106,6 +107,9 @@ func TestOpenAIEmbedder_Non2xxReturnsSentinel(t *testing.T) {
 	if !errors.Is(err, ErrEmbeddingUnavailable) {
 		t.Fatalf("want ErrEmbeddingUnavailable, got %v", err)
 	}
+	if strings.Contains(err.Error(), "boom internal detail") {
+		t.Fatalf("upstream body leaked into error: %v", err)
+	}
 }
 
 func TestOpenAIEmbedder_EmptyDataErrors(t *testing.T) {
@@ -115,7 +119,8 @@ func TestOpenAIEmbedder_EmptyDataErrors(t *testing.T) {
 	defer srv.Close()
 
 	e := NewOpenAIEmbedder(srv.URL, "", "m", 0)
-	if _, err := e.Embed(context.Background(), "x"); err == nil {
-		t.Fatal("expected error on empty data")
+	_, err := e.Embed(context.Background(), "x")
+	if err == nil || err.Error() != "no embeddings returned" {
+		t.Fatalf("err = %v, want %q", err, "no embeddings returned")
 	}
 }

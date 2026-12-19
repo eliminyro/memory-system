@@ -37,23 +37,32 @@ func TestWWWAuth401_InjectsChallengeOnUnauth(t *testing.T) {
 }
 
 func TestWWWAuth401_DoesNotTouchSuccessResponses(t *testing.T) {
-	w := &Wiring{}
-	mw := w.WWWAuth401()
-
-	inner := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		rw.Header().Set("Content-Type", "application/json")
-		rw.WriteHeader(http.StatusOK)
-		_, _ = rw.Write([]byte(`{"ok":true}`))
-	})
-
-	rec := httptest.NewRecorder()
-	mw(inner).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status: want 200, got %d", rec.Code)
+	cases := []struct {
+		name  string
+		inner http.HandlerFunc
+	}{
+		{"explicit 200", func(rw http.ResponseWriter, _ *http.Request) {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusOK)
+			_, _ = rw.Write([]byte(`{"ok":true}`))
+		}},
+		{"implicit 200 on write", func(rw http.ResponseWriter, _ *http.Request) {
+			_, _ = rw.Write([]byte(`{"ok":true}`))
+		}},
 	}
-	if got := rec.Header().Get("WWW-Authenticate"); got != "" {
-		t.Fatalf("WWW-Authenticate must not be set on 200; got %q", got)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mw := (&Wiring{}).WWWAuth401()
+			rec := httptest.NewRecorder()
+			mw(c.inner).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d", rec.Code)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+				t.Fatalf("WWW-Authenticate must not be set on 200; got %q", got)
+			}
+		})
 	}
 }
 
@@ -72,24 +81,5 @@ func TestWWWAuth401_PreservesUpstreamChallenge(t *testing.T) {
 
 	if got := rec.Header().Get("WWW-Authenticate"); got != existing {
 		t.Fatalf("WWW-Authenticate overwritten; want %q, got %q", existing, got)
-	}
-}
-
-func TestWWWAuth401_HandlesImplicit200OnWrite(t *testing.T) {
-	w := &Wiring{}
-	mw := w.WWWAuth401()
-
-	inner := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		_, _ = rw.Write([]byte(`{"ok":true}`))
-	})
-
-	rec := httptest.NewRecorder()
-	mw(inner).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/mcp", nil))
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status: want 200, got %d", rec.Code)
-	}
-	if got := rec.Header().Get("WWW-Authenticate"); got != "" {
-		t.Fatalf("WWW-Authenticate must not appear on implicit 200; got %q", got)
 	}
 }

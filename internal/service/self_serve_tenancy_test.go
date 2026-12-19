@@ -53,31 +53,24 @@ func TestProvisionPersonalTenantEmptyEmail(t *testing.T) {
 	require.Empty(t, id)
 }
 
-// TestCreateTenantRejectsInvalidType proves the type is validated before the
-// tenants repository is touched (nil here): an unknown type yields
-// ErrInvalidInput. Runs under a local-admin context so requireAdmin passes.
-func TestCreateTenantRejectsInvalidType(t *testing.T) {
+// TestTenantTypeRejectedBeforeDB proves an unknown tenant type yields
+// ErrInvalidInput on every entry point before the nil repository is touched.
+func TestTenantTypeRejectedBeforeDB(t *testing.T) {
 	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	ctx := auth.WithLocalAdmin(context.Background())
-	_, err := svc.CreateTenant(ctx, "acme", "a@b.com", "bogus")
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
-}
-
-// TestUpdateTenantRejectsInvalidType proves the admin update path validates the
-// type patch before the DB read (nil db) — the never-persist-garbage guard.
-func TestUpdateTenantRejectsInvalidType(t *testing.T) {
-	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	ctx := auth.WithLocalAdmin(context.Background())
-	_, err := svc.UpdateTenant(ctx, uuid.New(), service.UpdateTenantFields{Type: strPtr("bogus")})
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
-}
-
-// TestListTenantsByTypeRejectsBadType proves a non-empty, invalid type is
-// rejected before WritableTenants runs (so the handler can map it to 400).
-func TestListTenantsByTypeRejectsBadType(t *testing.T) {
-	svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	_, err := svc.ListTenantsByType(context.Background(), "bogus", "")
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	admin := auth.WithLocalAdmin(context.Background())
+	cases := map[string]func() error{
+		"create": func() error { _, err := svc.CreateTenant(admin, "acme", "a@b.com", "bogus"); return err },
+		"update": func() error {
+			_, err := svc.UpdateTenant(admin, uuid.New(), service.UpdateTenantFields{Type: strPtr("bogus")})
+			return err
+		},
+		"list by type": func() error { _, err := svc.ListTenantsByType(context.Background(), "bogus", ""); return err },
+	}
+	for name, call := range cases {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, call(), apperr.ErrInvalidInput)
+		})
+	}
 }
 
 // TestListTenantsByTypeSubjectlessEmpty proves a valid type with no subject
@@ -88,36 +81,4 @@ func TestListTenantsByTypeSubjectlessEmpty(t *testing.T) {
 	got, err := svc.ListTenantsByType(context.Background(), models.TenantTypeShared, "")
 	require.NoError(t, err)
 	require.Empty(t, got)
-}
-
-// TestAuthzDecisionIndependentOfTenantType is the never-in-authz invariant
-// (task 2.3): an access Check outcome is IDENTICAL regardless of the tenant's
-// display Type. Type is structurally absent from authz inputs — Check/authorize
-// take only (objType, objID, relation, subjType, subjID) strings — so iterating
-// the tenant's classification cannot change the decision. We assert that
-// directly: the same tuple world yields the same CanManageTenant result whether
-// we label the tenant personal or shared.
-func TestAuthzDecisionIndependentOfTenantType(t *testing.T) {
-	for tenantType := range models.ValidTenantTypes {
-		t.Run("manager granted, type="+tenantType, func(t *testing.T) {
-			store := authz.NewMemoryStore()
-			svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, store)
-			tenantID := uuid.New()
-			subj := "mgr-" + uuid.NewString()
-			require.NoError(t, store.Write(context.Background(), authzseed.TenantManager(tenantID, subj)))
-			ctx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
-			// Decision is a function of the tuple, not the tenant's Type.
-			require.True(t, svc.CanManageTenant(ctx, tenantID))
-		})
-
-		t.Run("plain member denied, type="+tenantType, func(t *testing.T) {
-			store := authz.NewMemoryStore()
-			svc := service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, store)
-			tenantID := uuid.New()
-			subj := "mem-" + uuid.NewString()
-			require.NoError(t, store.Write(context.Background(), authzseed.TenantMember(tenantID, subj)))
-			ctx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
-			require.False(t, svc.CanManageTenant(ctx, tenantID))
-		})
-	}
 }

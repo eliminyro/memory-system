@@ -45,26 +45,6 @@ func runBridge(t *testing.T, sub string, tid uuid.UUID, email string) bridgeResu
 	return res
 }
 
-// TestUserContextBridge_ResolvesSubjectFromSub: sub becomes auth.Subject.ID
-// directly (no DB) when a valid tenant_id claim is present.
-func TestUserContextBridge_ResolvesSubjectFromSub(t *testing.T) {
-	tid := uuid.New()
-	uid := uuid.New().String()
-	res := runBridge(t, uid, tid, "admin@example.com")
-	if !res.subjectOK {
-		t.Fatal("expected subject to be resolved from sub")
-	}
-	if res.subject.Type != auth.SubjectTypeUser || res.subject.ID != uid {
-		t.Fatalf("subject = %+v, want {user %s}", res.subject, uid)
-	}
-	if res.tenant != tid {
-		t.Fatalf("tenant = %s, want %s", res.tenant, tid)
-	}
-	if res.email != "admin@example.com" {
-		t.Fatalf("email = %q, want admin@example.com", res.email)
-	}
-}
-
 // TestUserContextBridge_EmptySubNoSubject: a valid tenant_id but empty sub sets
 // the tenant yet attaches no subject (Pass 2 fails closed).
 func TestUserContextBridge_EmptySubNoSubject(t *testing.T) {
@@ -89,8 +69,8 @@ func TestUserContextBridge_MultiUserTenant_SubjectIsPerUser(t *testing.T) {
 	if !res.subjectOK {
 		t.Fatal("expected subject from sub")
 	}
-	if res.subject.ID != idB {
-		t.Fatalf("subject id = %q, want %q", res.subject.ID, idB)
+	if res.subject.Type != auth.SubjectTypeUser || res.subject.ID != idB {
+		t.Fatalf("subject = %+v, want {user %s}", res.subject, idB)
 	}
 	if res.tenant != tenant {
 		t.Fatalf("tenant = %s, want %s", res.tenant, tenant)

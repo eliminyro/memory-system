@@ -45,8 +45,6 @@ func TestIsValidTenantType(t *testing.T) {
 		input string
 		want  bool
 	}{
-		{"personal accepted", TenantTypePersonal, true},
-		{"shared accepted", TenantTypeShared, true},
 		{"literal personal accepted", "personal", true},
 		{"literal shared accepted", "shared", true},
 		{"unknown rejected", "team", false},

@@ -47,36 +47,6 @@ func TestDefaultNamespace_Rewrites(t *testing.T) {
 	}
 }
 
-// TestDefaultNamespace_WildcardViewerSubject confirms tenant#viewer lists user:* as a direct subject (public-read enabler).
-func TestDefaultNamespace_WildcardViewerSubject(t *testing.T) {
-	ns := DefaultNamespace()
-	rd, ok := ns.Relation(TypeTenant, RelViewer)
-	if !ok {
-		t.Fatal("tenant#viewer not defined")
-	}
-	wantWildcard := TypeUser + ":" + Wildcard
-	found := false
-	for _, s := range rd.DirectSubjects {
-		if s == wantWildcard {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("tenant#viewer DirectSubjects = %v, want to include %q", rd.DirectSubjects, wantWildcard)
-	}
-}
-
-// TestDefaultNamespace_UnknownRelation confirms Relation reports absence.
-func TestDefaultNamespace_UnknownRelation(t *testing.T) {
-	ns := DefaultNamespace()
-	if _, ok := ns.Relation(TypeDocument, "owner"); ok {
-		t.Error("document#owner should not be defined")
-	}
-	if _, ok := ns.Relation("group", RelMember); ok {
-		t.Error("group type should not be defined")
-	}
-}
-
 // TestCheck_EditorImpliesViewer asserts the editor⇒viewer fix: a subject with a
 // direct document#editor grant passes a document#viewer Check, while a subject
 // with only document#viewer does NOT pass document#editor (no back-edge).

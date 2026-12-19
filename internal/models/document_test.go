@@ -17,6 +17,7 @@ func TestParsePath(t *testing.T) {
 	}{
 		{"four segments -> deep subcategory", "learnings/go/frameworks/gorm", "learnings", strptr("go/frameworks"), "gorm"},
 		{"five segments -> deeper subcategory", "prompts/a11s/platform/infra/root", "prompts", strptr("a11s/platform/infra"), "root"},
+		{"five segments under projects", "projects/a11s/platform/team/state", "projects", strptr("a11s/platform/team"), "state"},
 		{"single segment -> misc category", "foo", "misc", nil, "foo"},
 		{"two segments -> category/slug", "a/b", "a", nil, "b"},
 		{"three segments -> category/subcategory/slug", "a/b/c", "a", strptr("b"), "c"},

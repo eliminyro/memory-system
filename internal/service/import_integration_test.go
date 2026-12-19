@@ -12,6 +12,7 @@ import (
 	"github.com/eliminyro/memory-system/internal/auth"
 	"github.com/eliminyro/memory-system/internal/authz"
 	"github.com/eliminyro/memory-system/internal/authzseed"
+	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/repository"
 	"github.com/eliminyro/memory-system/internal/service"
 )
@@ -57,5 +58,5 @@ func TestImportDocuments(t *testing.T) {
 
 	// Tenant-scoping: the import must not be visible from another tenant.
 	_, err = docs.GetByPath(context.Background(), repository.ReadTenants(other.ID), other.ID, "learnings", &subcat, slug)
-	require.Error(t, err, "import must not leak into a different tenant")
+	require.ErrorIs(t, err, apperr.ErrNotFound, "import must not leak into a different tenant")
 }

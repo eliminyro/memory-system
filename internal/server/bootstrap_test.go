@@ -94,45 +94,25 @@ func TestBootstrapPostHandler_InvalidJSONIsBadRequest(t *testing.T) {
 	}
 }
 
-// TestBootstrapPostHandler_AcceptsFormEncoded proves the handler parses a
-// form-encoded body (no Content-Type, or application/x-www-form-urlencoded)
-// as well as JSON — task 4.1's "form-encoded OR JSON" requirement.
-func TestBootstrapPostHandler_AcceptsFormEncoded(t *testing.T) {
-	svc := newBootstrapUnitSvc("configured-secret")
-	h := bootstrapPostHandler(svc)
-
-	rec := postBootstrap(http.HandlerFunc(h), "application/x-www-form-urlencoded", `token=wrong`)
-	// Wrong token still 403s, but critically NOT 400 — proving the form body
-	// was parsed (an unparsed body would leave token empty, also 403, so the
-	// real assertion is that a *correct* token would be read; here we only
-	// need to prove parsing succeeded, not gate success, since success needs a
-	// database). A parse failure would surface as 400 from a decode error.
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403 (form body parsed, token gate still rejects) (%s)", rec.Code, rec.Body.String())
+func TestParseBootstrapRequest(t *testing.T) {
+	tests := []struct {
+		name, contentType, body string
+	}{
+		{"json", "application/json", `{"token":"tok","admin_email":"a@b.com","tenant_name":"Ada's memory"}`},
+		{"form", "application/x-www-form-urlencoded", `token=tok&admin_email=a%40b.com&tenant_name=Ada%27s+memory`},
 	}
-}
-
-func TestParseBootstrapRequest_JSON(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/bootstrap", strings.NewReader(`{"token":"tok","admin_email":"a@b.com","tenant_name":"Ada's memory"}`))
-	req.Header.Set("Content-Type", "application/json")
-	got, err := parseBootstrapRequest(req)
-	if err != nil {
-		t.Fatalf("parseBootstrapRequest: %v", err)
-	}
-	if got.Token != "tok" || got.AdminEmail != "a@b.com" || got.TenantName != "Ada's memory" {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-func TestParseBootstrapRequest_Form(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/bootstrap", strings.NewReader(`token=tok&admin_email=a%40b.com&tenant_name=Ada%27s+memory`))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	got, err := parseBootstrapRequest(req)
-	if err != nil {
-		t.Fatalf("parseBootstrapRequest: %v", err)
-	}
-	if got.Token != "tok" || got.AdminEmail != "a@b.com" || got.TenantName != "Ada's memory" {
-		t.Fatalf("got %+v", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/bootstrap", strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", tt.contentType)
+			got, err := parseBootstrapRequest(req)
+			if err != nil {
+				t.Fatalf("parseBootstrapRequest: %v", err)
+			}
+			if got.Token != "tok" || got.AdminEmail != "a@b.com" || got.TenantName != "Ada's memory" {
+				t.Fatalf("got %+v", got)
+			}
+		})
 	}
 }
 

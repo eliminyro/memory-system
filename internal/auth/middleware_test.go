@@ -83,10 +83,10 @@ func TestAPIKeyMiddleware401IsJSON(t *testing.T) {
 	}
 }
 
-// Successful auth still propagates tenant context and 200s through.
+// Successful auth propagates tenant, email and subject through to the handler.
 func TestAPIKeyMiddlewareAllowsValidKey(t *testing.T) {
 	tid := uuid.New()
-	mw := APIKeyMiddleware(stubValidator{info: KeyInfo{TenantID: tid, Email: "x@y"}})
+	mw := APIKeyMiddleware(stubValidator{info: KeyInfo{TenantID: tid, Email: "x@y", SubjectID: "tu-42"}})
 	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	req.Header.Set("Authorization", "Bearer ok")
 	rec := httptest.NewRecorder()
@@ -96,6 +96,13 @@ func TestAPIKeyMiddlewareAllowsValidKey(t *testing.T) {
 		called = true
 		if got := TenantIDFromContext(r.Context()); got != tid {
 			t.Fatalf("tenant id=%v want %v", got, tid)
+		}
+		if got := EmailFromContext(r.Context()); got != "x@y" {
+			t.Fatalf("email=%q want x@y", got)
+		}
+		sub, ok := SubjectFromContext(r.Context())
+		if !ok || sub != (Subject{Type: SubjectTypeUser, ID: "tu-42"}) {
+			t.Fatalf("subject = %+v (ok=%v), want {user tu-42}", sub, ok)
 		}
 		w.WriteHeader(http.StatusOK)
 	})).ServeHTTP(rec, req)

@@ -41,14 +41,22 @@ func TestReadableTenants_MemberOfT1(t *testing.T) {
 	home, t1 := uuid.New(), uuid.New()
 	subj := "user-" + uuid.NewString()
 	require.NoError(t, store.Write(context.Background(), authzseed.TenantMember(t1, subj)))
+	svc := ctReadSvc(store)
 
-	got, err := ctReadSvc(store).readableTenants(ctCtx(home, subj))
-	require.NoError(t, err)
-
-	require.Len(t, got, 3, "home + common + the directly-granted tenant")
-	require.True(t, ctHas(got, home), "home tenant always readable")
-	require.True(t, ctHas(got, models.BootstrapTenantID), "common pool always readable")
-	require.True(t, ctHas(got, t1), "directly-granted tenant readable")
+	resolvers := map[string]func() ([]uuid.UUID, error){
+		"readableTenants":     func() ([]uuid.UUID, error) { return svc.readableTenants(ctCtx(home, subj)) },
+		"readScope no filter": func() ([]uuid.UUID, error) { return svc.readScope(ctCtx(home, subj), nil) },
+	}
+	for name, resolve := range resolvers {
+		t.Run(name, func(t *testing.T) {
+			got, err := resolve()
+			require.NoError(t, err)
+			require.Len(t, got, 3, "home + common + the directly-granted tenant")
+			require.True(t, ctHas(got, home), "home tenant always readable")
+			require.True(t, ctHas(got, models.BootstrapTenantID), "common pool always readable")
+			require.True(t, ctHas(got, t1), "directly-granted tenant readable")
+		})
+	}
 }
 
 // A system admin who is a DIRECT member of only T1 must aggregate over
@@ -90,35 +98,12 @@ func TestReadableTenants_FreshTenantIsPrivate(t *testing.T) {
 	got, err := ctReadSvc(store).readableTenants(ctCtx(home, stranger))
 	require.NoError(t, err)
 	require.Len(t, got, 2, "stranger sees only home + common")
+	require.True(t, ctHas(got, home))
+	require.True(t, ctHas(got, models.BootstrapTenantID))
 	require.False(t, ctHas(got, tT), "a normally-seeded tenant must be private to a stranger")
 }
 
-func TestReadableTenants_NoMembership(t *testing.T) {
-	store := authz.NewMemoryStore()
-	home := uuid.New()
-	subj := "user-" + uuid.NewString()
-
-	got, err := ctReadSvc(store).readableTenants(ctCtx(home, subj))
-	require.NoError(t, err)
-
-	require.Len(t, got, 2, "no direct grants -> just home + common")
-	require.True(t, ctHas(got, home))
-	require.True(t, ctHas(got, models.BootstrapTenantID))
-}
-
-// --- readScope: nil aggregates, a set narrows, non-readable is empty ---
-
-func TestReadScope_NilAggregates(t *testing.T) {
-	store := authz.NewMemoryStore()
-	home, t1 := uuid.New(), uuid.New()
-	subj := "user-" + uuid.NewString()
-	require.NoError(t, store.Write(context.Background(), authzseed.TenantMember(t1, subj)))
-
-	got, err := ctReadSvc(store).readScope(ctCtx(home, subj), nil)
-	require.NoError(t, err)
-	require.Len(t, got, 3)
-	require.True(t, ctHas(got, home) && ctHas(got, models.BootstrapTenantID) && ctHas(got, t1))
-}
+// --- readScope: a set narrows, non-readable is empty ---
 
 func TestReadScope_FilterReadableTenant(t *testing.T) {
 	store := authz.NewMemoryStore()

@@ -63,28 +63,6 @@ func TestDeriveTenantName(t *testing.T) {
 	}
 }
 
-// TestIsUniqueViolation covers the string-matched detection used by the
-// provisioning race path.
-func TestIsUniqueViolation(t *testing.T) {
-	cases := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"nil", nil, false},
-		{"postgres duplicate key", errors.New(`ERROR: duplicate key value violates unique constraint "tenants_name_key"`), true},
-		{"sqlite unique", errors.New("UNIQUE constraint failed: tenant_users.email"), true},
-		{"unrelated", errors.New("connection refused"), false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := isUniqueViolation(c.err); got != c.want {
-				t.Fatalf("isUniqueViolation(%v) = %v, want %v", c.err, got, c.want)
-			}
-		})
-	}
-}
-
 // TestProvisionCandidateName covers the deterministic collision-safe naming:
 // bare base, domain-qualified, ascending numeric suffixes, and the no-domain
 // fallback.

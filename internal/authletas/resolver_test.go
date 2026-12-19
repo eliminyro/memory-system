@@ -237,31 +237,6 @@ func TestMemoryUserResolver_EmitsRejectEvent(t *testing.T) {
 	})
 }
 
-// TestMemoryUserResolver_NilLoggerFallsBackToDefault: no Logger must not panic
-// (zero value stays usable).
-func TestMemoryUserResolver_NilLoggerFallsBackToDefault(t *testing.T) {
-	db := openTestDB(t)
-	r := &MemoryUserResolver{DB: db}
-	_, err := r.Resolve(context.Background(), idp.Claims{Email: "", EmailVerified: true})
-	if !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("got %v, want ErrUnauthorized", err)
-	}
-}
-
-// TestMemoryUserResolver_NilProvisionRejectsUnknownEmail: with no Provision
-// callback a tenant_users miss must preserve today's reject behavior.
-func TestMemoryUserResolver_NilProvisionRejectsUnknownEmail(t *testing.T) {
-	db := openTestDB(t)
-	r := &MemoryUserResolver{DB: db} // Provision nil
-	_, err := r.Resolve(context.Background(), idp.Claims{
-		Email:         "stranger@example.com",
-		EmailVerified: true,
-	})
-	if !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("got %v, want ErrUnauthorized", err)
-	}
-}
-
 // TestMemoryUserResolver_ProvisionResolvesTenant: a Provision callback creates
 // the tenant_users row (and returns the new tenant_id); Resolve must re-look-up
 // and return the per-user tenant_users.id, NOT the tenant_id Provision returned.

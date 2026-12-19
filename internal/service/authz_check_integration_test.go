@@ -225,7 +225,7 @@ func TestAuthzCrossTenantDenied(t *testing.T) {
 	// section is not in readTenants(A)).
 	body := "x"
 	_, err = f.svc.UpdateSection(ctx, f.secB, &body, nil, false, nil)
-	require.Error(t, err, "cross-tenant update_section must be denied")
+	require.ErrorIs(t, err, apperr.ErrNotFound, "cross-tenant update_section must be denied")
 	require.ErrorIs(t, f.svc.MarkVerified(ctx, f.secB, nil), apperr.ErrNotFound)
 
 	// Read tenant_id filter to a non-readable tenant yields not-found, never that

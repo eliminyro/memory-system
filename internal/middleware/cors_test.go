@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -72,6 +73,7 @@ func TestCORS_Preflight_204NoContent(t *testing.T) {
 	}))
 	req := httptest.NewRequest(http.MethodOptions, "/oauth/token", nil)
 	req.Header.Set("Origin", "http://localhost:6274")
+	req.Header.Set("Access-Control-Request-Method", "POST")
 	req.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -83,6 +85,12 @@ func TestCORS_Preflight_204NoContent(t *testing.T) {
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "authorization, content-type" {
 		t.Fatalf("preflight should echo requested headers, got %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
+		t.Fatalf("Allow-Methods=%q must list POST", got)
+	}
+	if rec.Header().Get("Access-Control-Max-Age") == "" {
+		t.Fatal("Max-Age must be set on preflight")
 	}
 }
 

@@ -265,28 +265,6 @@ func TestImportEnqueue_TargetTenant(t *testing.T) {
 	}
 }
 
-// A malformed tenant_id is a 400, never a silent fallback to the context tenant:
-// importing into the wrong tenant is worse than a rejected request.
-func TestImportEnqueue_InvalidTargetTenant(t *testing.T) {
-	fake := &fakeImportJobs{}
-	h := &adminAPIHandler{importJobs: fake, maxUploadBytes: 1 << 20}
-
-	body, ct := multipartArchiveWithTenant(t, []byte("payload"), "not-a-uuid")
-	req := httptest.NewRequest(http.MethodPost, "/import", body)
-	req.Header.Set("Content-Type", ct)
-	req = req.WithContext(auth.WithTenantID(req.Context(), uuid.New()))
-	rec := httptest.NewRecorder()
-
-	h.enqueueImport(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 for malformed tenant_id", rec.Code)
-	}
-	if fake.created != nil {
-		t.Error("no job should be created for a malformed tenant_id")
-	}
-}
-
 // importStatus scopes GetStatusByID to the tenant_id query param (echoed by
 // enqueue), so a job an admin sent to another tenant is pollable even though the
 // caller's own context tenant differs.
@@ -311,29 +289,49 @@ func TestImportStatus_TargetTenantQuery(t *testing.T) {
 	}
 }
 
-// A malformed tenant_id query param on a status poll is a 400, never a silent
-// fallback to the caller's context tenant (B15): a typo'd override must not
-// quietly target the wrong scope and surface as a misleading 404. The job is
-// never looked up.
-func TestImportStatus_InvalidTargetTenant(t *testing.T) {
-	id := uuid.New()
-	// A getJob is wired so that, were the malformed override silently dropped,
-	// the handler would fall back to the context tenant and return 200 — making
-	// this test fail loudly if the bug regressed.
-	fake := &fakeImportJobs{getJob: &models.ImportJob{ID: id, TenantID: uuid.New(), Status: models.ImportJobStatusRunning}}
-	h := &adminAPIHandler{importJobs: fake}
+// A malformed tenant_id is a 400, never a silent fallback to the context tenant
+// (importing into the wrong tenant is worse than a rejected request), and the
+// request is rejected before any job is created or looked up.
+func TestImport_InvalidTargetTenant(t *testing.T) {
+	t.Run("enqueue", func(t *testing.T) {
+		fake := &fakeImportJobs{}
+		h := &adminAPIHandler{importJobs: fake, maxUploadBytes: 1 << 20}
 
-	req := httptest.NewRequest(http.MethodGet, "/import/"+id.String()+"?tenant_id=not-a-uuid", nil)
-	req.SetPathValue("id", id.String())
-	req = req.WithContext(auth.WithTenantID(req.Context(), uuid.New()))
-	rec := httptest.NewRecorder()
+		body, ct := multipartArchiveWithTenant(t, []byte("payload"), "not-a-uuid")
+		req := httptest.NewRequest(http.MethodPost, "/import", body)
+		req.Header.Set("Content-Type", ct)
+		req = req.WithContext(auth.WithTenantID(req.Context(), uuid.New()))
+		rec := httptest.NewRecorder()
 
-	h.importStatus(rec, req)
+		h.enqueueImport(rec, req)
 
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 for malformed tenant_id", rec.Code)
-	}
-	if fake.getStatusTenant != uuid.Nil {
-		t.Errorf("GetStatusByID was called (tenant=%s); a malformed tenant_id must reject before lookup", fake.getStatusTenant)
-	}
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 for malformed tenant_id", rec.Code)
+		}
+		if fake.created != nil {
+			t.Error("no job should be created for a malformed tenant_id")
+		}
+	})
+
+	t.Run("status", func(t *testing.T) {
+		id := uuid.New()
+		// A getJob is wired so a silently dropped override would fall back to the
+		// context tenant and return 200, failing the test loudly.
+		fake := &fakeImportJobs{getJob: &models.ImportJob{ID: id, TenantID: uuid.New(), Status: models.ImportJobStatusRunning}}
+		h := &adminAPIHandler{importJobs: fake}
+
+		req := httptest.NewRequest(http.MethodGet, "/import/"+id.String()+"?tenant_id=not-a-uuid", nil)
+		req.SetPathValue("id", id.String())
+		req = req.WithContext(auth.WithTenantID(req.Context(), uuid.New()))
+		rec := httptest.NewRecorder()
+
+		h.importStatus(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 for malformed tenant_id", rec.Code)
+		}
+		if fake.getStatusTenant != uuid.Nil {
+			t.Errorf("GetStatusByID was called (tenant=%s); a malformed tenant_id must reject before lookup", fake.getStatusTenant)
+		}
+	})
 }

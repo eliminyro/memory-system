@@ -20,37 +20,29 @@ func newImportUnitSvc() *service.MemoryService {
 	return service.NewMemoryService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
-// TestImportDocumentsSkipsUnparseablePath proves a path that does not parse
-// to a category/slug is counted as Skipped, not Failed, and does not abort
-// the import (spec scenario: *Skip an unparseable path*).
-func TestImportDocumentsSkipsUnparseablePath(t *testing.T) {
-	svc := newImportUnitSvc()
-	src := func(emit func(path string, content []byte) error) error {
-		return emit("", []byte("irrelevant"))
-	}
-
-	result, err := svc.ImportDocuments(context.Background(), uuid.New(), src)
-	require.NoError(t, err)
-	require.Equal(t, service.ImportResult{Skipped: 1}, result)
-}
-
-// TestImportDocumentsCountsMultipleSkips proves counts accumulate correctly
-// across a DocSource that emits several unparseable paths in one pass.
-func TestImportDocumentsCountsMultipleSkips(t *testing.T) {
-	svc := newImportUnitSvc()
-	paths := []string{"", "", ".md"}
-	src := func(emit func(path string, content []byte) error) error {
-		for _, p := range paths {
-			if err := emit(p, nil); err != nil {
-				return err
+// TestImportDocumentsSkipsUnparseablePaths proves paths that do not parse to a
+// category/slug are counted as Skipped, not Failed, and do not abort the import.
+func TestImportDocumentsSkipsUnparseablePaths(t *testing.T) {
+	for name, paths := range map[string][]string{
+		"one":   {""},
+		"three": {"", "", ".md"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := newImportUnitSvc()
+			src := func(emit func(path string, content []byte) error) error {
+				for _, p := range paths {
+					if err := emit(p, []byte("irrelevant")); err != nil {
+						return err
+					}
+				}
+				return nil
 			}
-		}
-		return nil
-	}
 
-	result, err := svc.ImportDocuments(context.Background(), uuid.New(), src)
-	require.NoError(t, err)
-	require.Equal(t, service.ImportResult{Skipped: 3}, result)
+			result, err := svc.ImportDocuments(context.Background(), uuid.New(), src)
+			require.NoError(t, err)
+			require.Equal(t, service.ImportResult{Skipped: len(paths)}, result)
+		})
+	}
 }
 
 // TestImportDocumentsSourceErrorPropagates proves a DocSource-level failure

@@ -10,28 +10,25 @@ import (
 	"github.com/eliminyro/memory-system/internal/service"
 )
 
-func TestFakeEmbedder_Deterministic(t *testing.T) {
-	e := service.NewFakeEmbedder(768)
-	v1, err := e.Embed(context.Background(), "hello world")
-	require.NoError(t, err)
-	v2, err := e.Embed(context.Background(), "hello world")
-	require.NoError(t, err)
-	assert.Equal(t, v1.Slice(), v2.Slice(), "same input must produce same vector")
-}
+func TestFakeEmbedder(t *testing.T) {
+	embed := func(t *testing.T, e *service.FakeEmbedder, in string) []float32 {
+		t.Helper()
+		v, err := e.Embed(context.Background(), in)
+		require.NoError(t, err)
+		return v.Slice()
+	}
 
-func TestFakeEmbedder_DifferentInputsDifferentVectors(t *testing.T) {
-	e := service.NewFakeEmbedder(768)
-	v1, err := e.Embed(context.Background(), "hello")
-	require.NoError(t, err)
-	v2, err := e.Embed(context.Background(), "world")
-	require.NoError(t, err)
-	assert.NotEqual(t, v1.Slice(), v2.Slice())
-}
-
-func TestFakeEmbedder_RespectsDimensions(t *testing.T) {
-	e := service.NewFakeEmbedder(256)
-	v, err := e.Embed(context.Background(), "x")
-	require.NoError(t, err)
-	assert.Equal(t, 256, len(v.Slice()))
-	assert.Equal(t, 256, e.Dimensions())
+	t.Run("same input same vector", func(t *testing.T) {
+		e := service.NewFakeEmbedder(768)
+		assert.Equal(t, embed(t, e, "hello world"), embed(t, e, "hello world"))
+	})
+	t.Run("different inputs different vectors", func(t *testing.T) {
+		e := service.NewFakeEmbedder(768)
+		assert.NotEqual(t, embed(t, e, "hello"), embed(t, e, "world"))
+	})
+	t.Run("respects dimensions", func(t *testing.T) {
+		e := service.NewFakeEmbedder(256)
+		assert.Len(t, embed(t, e, "x"), 256)
+		assert.Equal(t, 256, e.Dimensions())
+	})
 }

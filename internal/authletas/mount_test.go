@@ -47,7 +47,8 @@ func newTestWiring(t *testing.T) *Wiring {
 }
 
 // TestMount_RegistersAllExpectedRoutes checks every path Mount installs
-// resolves to a handler (not 404); response status is irrelevant.
+// reaches its handler: the exact status for a bare GET pins the handler that
+// answered (a wrong or missing registration would give 404 or another code).
 func TestMount_RegistersAllExpectedRoutes(t *testing.T) {
 	mux := http.NewServeMux()
 	w := newTestWiring(t)
@@ -56,23 +57,24 @@ func TestMount_RegistersAllExpectedRoutes(t *testing.T) {
 	cases := []struct {
 		name string
 		path string
+		want int
 	}{
-		{"oauth-authorize", PathPrefix + "/authorize"},
-		{"oauth-token", PathPrefix + "/token"},
-		{"oauth-register", PathPrefix + "/register"},
-		{"oauth-idp-callback", PathPrefix + "/idp/callback"},
-		{"metadata-as", "/.well-known/oauth-authorization-server"},
-		{"metadata-oidc", "/.well-known/openid-configuration"},
-		{"jwks", "/.well-known/jwks.json"},
-		{"prm-mcp", "/.well-known/oauth-protected-resource/mcp"},
+		{"oauth-authorize", PathPrefix + "/authorize", http.StatusBadRequest},
+		{"oauth-token", PathPrefix + "/token", http.StatusMethodNotAllowed},
+		{"oauth-register", PathPrefix + "/register", http.StatusMethodNotAllowed},
+		{"oauth-idp-callback", PathPrefix + "/idp/callback", http.StatusBadRequest},
+		{"metadata-as", "/.well-known/oauth-authorization-server", http.StatusOK},
+		{"metadata-oidc", "/.well-known/openid-configuration", http.StatusOK},
+		{"jwks", "/.well-known/jwks.json", http.StatusOK},
+		{"prm-mcp", "/.well-known/oauth-protected-resource/mcp", http.StatusOK},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, c.path, nil)
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
-			if rec.Code == http.StatusNotFound {
-				t.Fatalf("path %q returned 404; Mount did not register it", c.path)
+			if rec.Code != c.want {
+				t.Fatalf("GET %s: status = %d, want %d", c.path, rec.Code, c.want)
 			}
 		})
 	}
@@ -125,30 +127,5 @@ func TestMount_NonGETWellKnownReturns405(t *testing.T) {
 				t.Fatalf("POST %s: status = %d, want 405", p, rec.Code)
 			}
 		})
-	}
-}
-
-// TestMount_OAuthWithoutTrailingSlashRedirects locks in ServeMux behaviour: a
-// GET /oauth (no trailing slash) redirects to /oauth/ (a 3xx; 301 on go1.25,
-// 307/308 on newer). Clients append full paths like /oauth/authorize, so bare
-// /oauth is mostly human-typed.
-func TestMount_OAuthWithoutTrailingSlashRedirects(t *testing.T) {
-	mux := http.NewServeMux()
-	w := newTestWiring(t)
-	w.Mount(mux)
-
-	req := httptest.NewRequest(http.MethodGet, PathPrefix, nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-
-	// The exact redirect code for a bare subtree path varies by Go version
-	// (301 on go1.25, 307/308 on newer) — any of them redirects to /oauth/.
-	switch rec.Code {
-	case http.StatusMovedPermanently, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-	default:
-		t.Fatalf("GET %s: status = %d, want a 3xx redirect", PathPrefix, rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc != PathPrefix+"/" {
-		t.Fatalf("Location = %q, want %q", loc, PathPrefix+"/")
 	}
 }

@@ -4,6 +4,7 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -72,7 +73,8 @@ func TestUserRoleLifecycle(t *testing.T) {
 
 	// Duplicate email is refused.
 	_, err = svc.GrantTenantUser(ctx, email, tenant.ID, "member")
-	require.Error(t, err)
+	require.ErrorContains(t, err, "duplicate key")
+	require.NotErrorIs(t, err, apperr.ErrInvalidInput)
 
 	// member -> admin adds the admin tuple.
 	_, err = svc.UpdateTenantUserRole(ctx, email, "admin")
@@ -112,8 +114,8 @@ func TestKeyRotation(t *testing.T) {
 	require.NoError(t, err)
 	newPlain, _, err := svc.RotateAPIKey(ctx, oldKey.ID, 0)
 	require.NoError(t, err)
-	if _, err := validator.ValidateKey(ctx, oldPlain); err == nil {
-		t.Error("old key still valid after immediate rotation")
+	if _, err := validator.ValidateKey(ctx, oldPlain); !errors.Is(err, auth.ErrInvalidKey) {
+		t.Errorf("old key after immediate rotation: err = %v, want ErrInvalidKey", err)
 	}
 	if _, err := validator.ValidateKey(ctx, newPlain); err != nil {
 		t.Errorf("new key invalid after rotation: %v", err)
@@ -141,9 +143,9 @@ func TestAdminOpsFailClosedWithoutAdmin(t *testing.T) {
 
 	// A bare context: no subject, no local-admin flag.
 	_, err := svc.GrantTenantUser(context.Background(), "x@example.com", uuid.New(), "member")
-	require.Error(t, err)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 	_, err = svc.CreateTenant(context.Background(), "nope", "")
-	require.Error(t, err)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 }
 
 // A database failure while looking up a user or tenant is an internal error, not

@@ -29,13 +29,24 @@ func TestAPISearch_RequiresQuery(t *testing.T) {
 	}
 }
 
-func TestAPIGetDocument_InvalidID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/documents/not-a-uuid", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("bad id = %d, want 400", rec.Code)
+// Malformed path ids are 400 on every id route, before the service is reached.
+func TestAPI_InvalidPathID(t *testing.T) {
+	tests := []struct{ method, path, body string }{
+		{http.MethodGet, "/documents/not-a-uuid", ""},
+		{http.MethodPatch, "/sections/not-a-uuid", ""},
+		{http.MethodPost, "/sections/xxx/verify", ""},
+		{http.MethodDelete, "/documents/xxx", ""},
+		{http.MethodPatch, "/documents/not-a-uuid", `{"title":"x"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			h := &apiHandler{}
+			rec := httptest.NewRecorder()
+			h.mux().ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+		})
 	}
 }
 
@@ -121,52 +132,22 @@ func TestUIConfigServed(t *testing.T) {
 	}
 }
 
-func TestUIRedirectPreservesQuery(t *testing.T) {
-	rec := httptest.NewRecorder()
-	uiRedirectHandler(rec, httptest.NewRequest(http.MethodGet, "/ui?code=abc&state=xyz", nil))
-	if rec.Code != http.StatusFound {
-		t.Fatalf("status = %d, want 302", rec.Code)
+func TestUIRedirect(t *testing.T) {
+	tests := []struct{ name, target, wantLoc string }{
+		{"preserves query", "/ui?code=abc&state=xyz", "/ui/?code=abc&state=xyz"},
+		{"no query", "/ui", "/ui/"},
 	}
-	if loc := rec.Header().Get("Location"); loc != "/ui/?code=abc&state=xyz" {
-		t.Errorf("Location = %q, want /ui/?code=abc&state=xyz", loc)
-	}
-}
-
-func TestUIRedirectNoQuery(t *testing.T) {
-	rec := httptest.NewRecorder()
-	uiRedirectHandler(rec, httptest.NewRequest(http.MethodGet, "/ui", nil))
-	if loc := rec.Header().Get("Location"); loc != "/ui/" {
-		t.Errorf("Location = %q, want /ui/", loc)
-	}
-}
-
-func TestAPIPatchSection_InvalidID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPatch, "/sections/not-a-uuid", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("got %d, want 400", rec.Code)
-	}
-}
-
-func TestAPIVerifySection_InvalidID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/sections/xxx/verify", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("got %d, want 400", rec.Code)
-	}
-}
-
-func TestAPIDeleteDocument_InvalidID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodDelete, "/documents/xxx", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("got %d, want 400", rec.Code)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			uiRedirectHandler(rec, httptest.NewRequest(http.MethodGet, tt.target, nil))
+			if rec.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", rec.Code)
+			}
+			if loc := rec.Header().Get("Location"); loc != tt.wantLoc {
+				t.Errorf("Location = %q, want %q", loc, tt.wantLoc)
+			}
+		})
 	}
 }
 
@@ -174,16 +155,6 @@ func TestAPIPatchSection_EmptyBody(t *testing.T) {
 	h := &apiHandler{}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPatch, "/sections/"+uuid.NewString(), strings.NewReader(`{}`))
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("got %d, want 400", rec.Code)
-	}
-}
-
-func TestAPIPatchDocument_InvalidID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPatch, "/documents/not-a-uuid", strings.NewReader(`{"title":"x"}`))
 	h.mux().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("got %d, want 400", rec.Code)
@@ -236,95 +207,57 @@ func TestTenantFilter(t *testing.T) {
 }
 
 // A malformed ?tenant_id must 400 before the handler ever reaches the service —
-// so these run with a nil memory (parse failure short-circuits).
-func TestAPISearch_MalformedTenantID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/search?q=x&tenant_id=not-a-uuid", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("malformed tenant_id = %d, want 400", rec.Code)
+// so these run with a nil memory (parse failure short-circuits). The document
+// route uses a valid path id so parsing reaches the tenant_id check.
+func TestAPI_MalformedTenantID(t *testing.T) {
+	for _, path := range []string{
+		"/search?q=x&tenant_id=not-a-uuid",
+		"/documents?tenant_id=not-a-uuid",
+		"/index?tenant_id=not-a-uuid",
+		"/documents/" + uuid.NewString() + "?tenant_id=not-a-uuid",
+	} {
+		t.Run(path, func(t *testing.T) {
+			h := &apiHandler{}
+			rec := httptest.NewRecorder()
+			h.mux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("malformed tenant_id = %d, want 400", rec.Code)
+			}
+		})
 	}
 }
 
-func TestAPIListDocuments_MalformedTenantID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/documents?tenant_id=not-a-uuid", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("malformed tenant_id = %d, want 400", rec.Code)
-	}
-}
-
-func TestAPIGetIndex_MalformedTenantID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/index?tenant_id=not-a-uuid", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("malformed tenant_id = %d, want 400", rec.Code)
-	}
-}
-
-func TestAPIGetDocument_MalformedTenantID(t *testing.T) {
-	h := &apiHandler{}
-	rec := httptest.NewRecorder()
-	// Valid path id so parsing gets past the id check and reaches the tenant_id parse.
-	req := httptest.NewRequest(http.MethodGet, "/documents/"+uuid.NewString()+"?tenant_id=not-a-uuid", nil)
-	h.mux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("malformed tenant_id = %d, want 400", rec.Code)
-	}
-}
-
-// The search response marshals repository.SearchResult directly (writeJSON →
-// json.Encode), so the owning-tenant labels must appear on the wire via the json tags.
-func TestSearchResult_TenantLabelsInResponse(t *testing.T) {
+// Search results and the get-document response marshal their structs directly,
+// so the owning-tenant labels must appear on the wire via the json tags.
+func TestTenantLabelsInResponse(t *testing.T) {
 	tid := uuid.New()
-	res := []repository.SearchResult{{TenantID: tid, TenantName: "acme", TenantType: "shared"}}
-	b, err := json.Marshal(jsonList(res))
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+	tests := []struct {
+		name string
+		body any
+	}{
+		{"search result", jsonList([]repository.SearchResult{{TenantID: tid, TenantName: "acme", TenantType: "shared"}})},
+		{"document view", []service.DocumentView{{TenantID: tid, TenantName: "acme", TenantType: "shared"}}},
 	}
-	var got []map[string]any
-	if err := json.Unmarshal(b, &got); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("len = %d, want 1", len(got))
-	}
-	if got[0]["tenant_id"] != tid.String() {
-		t.Errorf("tenant_id = %v, want %s", got[0]["tenant_id"], tid)
-	}
-	if got[0]["tenant_name"] != "acme" {
-		t.Errorf("tenant_name = %v, want acme", got[0]["tenant_name"])
-	}
-	if got[0]["tenant_type"] != "shared" {
-		t.Errorf("tenant_type = %v, want shared", got[0]["tenant_type"])
-	}
-}
-
-// The get-document response marshals service.DocumentView directly, so its
-// owning-tenant labels must appear on the wire via the json tags.
-func TestDocumentView_TenantLabelsInResponse(t *testing.T) {
-	tid := uuid.New()
-	b, err := json.Marshal(service.DocumentView{TenantID: tid, TenantName: "acme", TenantType: "shared"})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	var got map[string]any
-	if err := json.Unmarshal(b, &got); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if got["tenant_id"] != tid.String() {
-		t.Errorf("tenant_id = %v, want %s", got["tenant_id"], tid)
-	}
-	if got["tenant_name"] != "acme" {
-		t.Errorf("tenant_name = %v, want acme", got["tenant_name"])
-	}
-	if got["tenant_type"] != "shared" {
-		t.Errorf("tenant_type = %v, want shared", got["tenant_type"])
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := json.Marshal(tt.body)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			var got []map[string]any
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("len = %d, want 1", len(got))
+			}
+			want := map[string]any{"tenant_id": tid.String(), "tenant_name": "acme", "tenant_type": "shared"}
+			for k, v := range want {
+				if got[0][k] != v {
+					t.Errorf("%s = %v, want %v", k, got[0][k], v)
+				}
+			}
+		})
 	}
 }
 

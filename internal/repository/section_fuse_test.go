@@ -41,16 +41,6 @@ func TestFuse_BothListOutranksSingle(t *testing.T) {
 	}
 }
 
-// TestFuse_LexicalOnlyRetained: a candidate matching only the keyword list must
-// survive fusion (the point of the FULL OUTER JOIN).
-func TestFuse_LexicalOnlyRetained(t *testing.T) {
-	lex := uuid.New()
-	out := fuseHybrid([]hybridRow{{SectionID: lex, HasLex: true, LexRank: 0.5}}, 10, 20)
-	if findByID(out, lex) == nil {
-		t.Fatal("lexical-only candidate must survive fusion")
-	}
-}
-
 // TestFuse_VectorOnlyFloorGate: a distant vector-only neighbour below the floor
 // is dropped, but the same low similarity is kept when the row also matches
 // lexically (which has already cleared a real text match).
@@ -95,14 +85,17 @@ func TestFuse_RankContributionStableAcrossBatches(t *testing.T) {
 	}
 }
 
-// TestFuse_TierFromStructure: a both-list match reaches "high"; a single-list
-// match past the half-pool boundary falls to "low".
+// TestFuse_TierFromStructure: a both-list match reaches "high"; a lexical-only
+// row survives fusion as "standard"; a single-list match past the half-pool
+// boundary falls to "low".
 func TestFuse_TierFromStructure(t *testing.T) {
 	const poolSize = 20
 	both := uuid.New()
 	deep := uuid.New()
+	lex := uuid.New()
 	rows := []hybridRow{
 		{SectionID: both, HasVec: true, VecSim: 0.9, HasLex: true, LexRank: 0.9},
+		{SectionID: lex, HasLex: true, LexRank: 0.5},
 		{SectionID: deep, HasVec: true, VecSim: vecOnlyFloor}, // survives the gate, ranks last
 	}
 	// Fill the vector list past the half-pool boundary so `deep` lands beyond rank pool/2.
@@ -120,6 +113,13 @@ func TestFuse_TierFromStructure(t *testing.T) {
 	}
 	if d.Tier != "low" {
 		t.Errorf("deep single-list tier = %q, want low", d.Tier)
+	}
+	l := findByID(out, lex)
+	if l == nil {
+		t.Fatal("lexical-only row was dropped")
+	}
+	if l.Tier != "standard" {
+		t.Errorf("lex-only tier = %q, want standard", l.Tier)
 	}
 }
 

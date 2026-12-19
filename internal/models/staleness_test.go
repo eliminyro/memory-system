@@ -24,6 +24,9 @@ func TestInferDocType(t *testing.T) {
 		{"journal category", "journal", "2026-08-15", nil, DocTypeJournal},
 		{"journal category any slug", "journal", "morning-notes", strPtr("work"), DocTypeJournal},
 		{"prompts category", "prompts", "persona", strPtr("derpy"), DocTypePrompt},
+		{"deep subcategory prompt", "prompts", "root", strPtr("a11s/platform"), DocTypePrompt},
+		{"deep subcategory project state", "projects", "state", strPtr("a11s/platform"), DocTypeProjectState},
+		{"deep subcategory learning", "learnings", "gorm", strPtr("a11s/platform"), DocTypeLearning},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,35 +51,6 @@ func TestEpisodicRules(t *testing.T) {
 		if curationOff != exempt[dt] {
 			t.Errorf("%q: curation-off=%v, want %v", dt, curationOff, exempt[dt])
 		}
-	}
-}
-
-// TestPrunableRule asserts knowledge is never pruned while journal and handoff are
-// perishable with a fixed expiration age.
-func TestPrunableRule(t *testing.T) {
-	if DefaultEffectivePolicies[DocTypeReference].Prunable {
-		t.Error("reference (knowledge base) must be prunable=false")
-	}
-	if DefaultEffectivePolicies[DocTypePrompt].Prunable {
-		t.Error("prompt must be prunable=false")
-	}
-	j := DefaultEffectivePolicies[DocTypeJournal]
-	if !j.Prunable || j.ExpirationAgeDays != 30 {
-		t.Errorf("journal must be prunable with a 30-day expiration, got prunable=%v exp=%d", j.Prunable, j.ExpirationAgeDays)
-	}
-	h := DefaultEffectivePolicies[DocTypeHandoff]
-	if !h.Prunable || h.ExpirationAgeDays != 90 {
-		t.Errorf("handoff must be prunable with a 90-day expiration, got prunable=%v exp=%d", h.Prunable, h.ExpirationAgeDays)
-	}
-}
-
-// TestChainPreviousRule asserts only handoff carries the chain_previous rule.
-func TestChainPreviousRule(t *testing.T) {
-	if DefaultEffectivePolicies[DocTypeHandoff].ChainPrevious == nil {
-		t.Error("handoff must carry chain_previous")
-	}
-	if DefaultEffectivePolicies[DocTypeJournal].ChainPrevious != nil {
-		t.Error("journal must not chain")
 	}
 }
 

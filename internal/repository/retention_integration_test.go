@@ -182,26 +182,24 @@ func TestPerishableRetention_MigratedDefaults(t *testing.T) {
 	rng := rand.New(rand.NewSource(23))
 	ctx := context.Background()
 
-	get := func(dt string) models.DocTypePolicy {
-		var row models.DocTypePolicy
-		require.NoError(t, db.Where("doc_type = ?", dt).First(&row).Error)
-		return row
+	seeds := []struct {
+		docType  string
+		prunable bool
+		expDays  int
+	}{
+		{models.DocTypeReference, false, 30}, // knowledge grace
+		{models.DocTypeJournal, true, 30},
+		{models.DocTypeHandoff, true, 90},
+		{models.DocTypePrompt, false, 0}, // pinned out of archive-on-grace
 	}
-	ref := get(models.DocTypeReference)
-	require.NotNil(t, ref.Prunable)
-	require.False(t, *ref.Prunable, "reference must be non-prunable after migrate")
-
-	jr := get(models.DocTypeJournal)
-	require.NotNil(t, jr.Prunable)
-	require.True(t, *jr.Prunable)
-	require.NotNil(t, jr.ExpirationAgeDays)
-	require.Equal(t, 30, *jr.ExpirationAgeDays)
-
-	hf := get(models.DocTypeHandoff)
-	require.NotNil(t, hf.Prunable)
-	require.True(t, *hf.Prunable)
-	require.NotNil(t, hf.ExpirationAgeDays)
-	require.Equal(t, 90, *hf.ExpirationAgeDays)
+	for _, sd := range seeds {
+		var row models.DocTypePolicy
+		require.NoError(t, db.Where("doc_type = ?", sd.docType).First(&row).Error)
+		require.NotNil(t, row.Prunable, sd.docType)
+		require.Equal(t, sd.prunable, *row.Prunable, "%s prunable", sd.docType)
+		require.NotNil(t, row.ExpirationAgeDays, sd.docType)
+		require.Equal(t, sd.expDays, *row.ExpirationAgeDays, "%s expiration_age_days", sd.docType)
+	}
 
 	// The now-dead grace column must be gone.
 	var graceCols int64

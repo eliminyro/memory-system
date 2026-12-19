@@ -115,57 +115,33 @@ func TestRateLimit_ReadyIsThrottled(t *testing.T) {
 	}
 }
 
-// Depth 0 (default) ignores X-Forwarded-For entirely and keys on RemoteAddr's
-// host — a spoofed XFF can't move the key.
-func TestClientIP_Depth0IgnoresXFF(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.RemoteAddr = "9.9.9.9:4321"
-	req.Header.Set("X-Forwarded-For", "1.2.3.4, 5.6.7.8")
-	if got := clientIP(req, 0); got != "9.9.9.9" {
-		t.Fatalf("clientIP(depth 0) = %q, want 9.9.9.9 (XFF ignored)", got)
+// clientIP keys on RemoteAddr unless a trusted proxy depth is configured, then
+// on the XFF entry that many hops from the right; a client-spoofed leftmost
+// entry never moves the key, and a too-short XFF falls back to RemoteAddr.
+func TestClientIP(t *testing.T) {
+	tests := []struct {
+		name  string
+		depth int
+		xff   string
+		want  string
+	}{
+		{"depth 0 ignores XFF", 0, "1.2.3.4, 5.6.7.8", "9.9.9.9"},
+		{"depth 1 uses last hop", 1, "5.6.7.8, 203.0.113.9", "203.0.113.9"},
+		{"depth 1 ignores spoofed leftmost", 1, "6.6.6.6, 203.0.113.9", "203.0.113.9"},
+		{"depth 1 single entry", 1, "203.0.113.9", "203.0.113.9"},
+		{"depth 1 missing XFF falls back", 1, "", "9.9.9.9"},
+		{"depth 2 short XFF falls back", 2, "5.6.7.8", "9.9.9.9"},
 	}
-}
-
-// Depth 1 keys on the last XFF entry — the IP the single trusted proxy observed.
-func TestClientIP_Depth1UsesLastHop(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.RemoteAddr = "10.0.0.1:1234"
-	req.Header.Set("X-Forwarded-For", "5.6.7.8, 203.0.113.9")
-	if got := clientIP(req, 1); got != "203.0.113.9" {
-		t.Fatalf("clientIP(depth 1) = %q, want 203.0.113.9", got)
-	}
-}
-
-// A client-spoofed extra leftmost XFF entry does NOT change the depth-1 key:
-// only the rightmost (trusted) hop is read.
-func TestClientIP_Depth1IgnoresSpoofedLeftmost(t *testing.T) {
-	base := httptest.NewRequest(http.MethodGet, "/", nil)
-	base.RemoteAddr = "10.0.0.1:1234"
-	base.Header.Set("X-Forwarded-For", "203.0.113.9")
-	want := clientIP(base, 1)
-
-	spoofed := httptest.NewRequest(http.MethodGet, "/", nil)
-	spoofed.RemoteAddr = "10.0.0.1:1234"
-	spoofed.Header.Set("X-Forwarded-For", "6.6.6.6, 203.0.113.9")
-	if got := clientIP(spoofed, 1); got != want {
-		t.Fatalf("spoofed leftmost changed key: got %q, want %q", got, want)
-	}
-}
-
-// A too-short XFF (fewer entries than the trusted depth) falls back to RemoteAddr
-// rather than trusting a client-supplied value. Covers both the missing-header
-// case at depth 1 and the fewer-than-N-entries case at depth 2.
-func TestClientIP_ShortXFFFallsBack(t *testing.T) {
-	missing := httptest.NewRequest(http.MethodGet, "/", nil)
-	missing.RemoteAddr = "9.9.9.9:4321" // no XFF header at all
-	if got := clientIP(missing, 1); got != "9.9.9.9" {
-		t.Fatalf("clientIP(depth 1, no XFF) = %q, want 9.9.9.9 (fallback)", got)
-	}
-
-	shortHdr := httptest.NewRequest(http.MethodGet, "/", nil)
-	shortHdr.RemoteAddr = "9.9.9.9:4321"
-	shortHdr.Header.Set("X-Forwarded-For", "5.6.7.8") // 1 entry, depth 2 needs 2
-	if got := clientIP(shortHdr, 2); got != "9.9.9.9" {
-		t.Fatalf("clientIP(depth 2, short XFF) = %q, want 9.9.9.9 (fallback)", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "9.9.9.9:4321"
+			if tt.xff != "" {
+				req.Header.Set("X-Forwarded-For", tt.xff)
+			}
+			if got := clientIP(req, tt.depth); got != tt.want {
+				t.Fatalf("clientIP(depth %d, xff %q) = %q, want %q", tt.depth, tt.xff, got, tt.want)
+			}
+		})
 	}
 }

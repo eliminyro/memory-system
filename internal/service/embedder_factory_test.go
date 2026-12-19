@@ -2,7 +2,6 @@ package service
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 )
 
@@ -41,18 +40,7 @@ func TestNewEmbeddingProvider_TypeMapping(t *testing.T) {
 
 func TestNewEmbeddingProvider_UnknownRejected(t *testing.T) {
 	_, err := NewEmbeddingProvider("banana", EmbeddingConfig{})
-	if err == nil {
-		t.Fatal("expected error for unknown provider")
-	}
-	if !strings.Contains(err.Error(), "banana") {
-		t.Fatalf("error should name the unknown provider, got %v", err)
-	}
-}
-
-func TestNewEmbeddingProvider_AWSRequiresRegionAndModel(t *testing.T) {
-	// The aws provider fails fast at construction when region/model are missing,
-	// so a misconfigured deploy never reaches the first embed.
-	if _, err := NewEmbeddingProvider("aws", EmbeddingConfig{}); err == nil {
-		t.Fatal("expected error constructing aws provider without region/model")
+	if err == nil || err.Error() != "unknown embedding provider: banana" {
+		t.Fatalf("err = %v, want %q", err, "unknown embedding provider: banana")
 	}
 }

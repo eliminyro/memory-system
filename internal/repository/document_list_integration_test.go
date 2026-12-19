@@ -61,32 +61,63 @@ func slugs(docs []models.Document) []string {
 	return out
 }
 
-func TestList_SlugPrefix(t *testing.T) {
-	db := openListPG(t)
-	repo := repository.NewDocumentRepository(db)
-	ten := listTenant(t, db)
-	scope := []uuid.UUID{ten}
+// TestList_PrefixFilters: slug and subcategory prefixes match the node and its
+// descendants, never a sibling sharing a textual prefix, and treat % literally.
+func TestList_PrefixFilters(t *testing.T) {
 	now := time.Now()
-	cat := "journal"
-	for _, s := range []string{"2026-08-01", "2026-08-15", "2026-09-01", "2025-12-31"} {
-		seedListDoc(t, db, ten, cat, s, "t", now, now)
+	subcat := func(db *gorm.DB, ten uuid.UUID, cat, sub string) {
+		s := sub
+		doc := &models.Document{ID: uuid.New(), TenantID: ten, Category: cat, Subcategory: &s, Slug: "root", Title: "t", DocType: "reference"}
+		require.NoError(t, db.Create(doc).Error)
 	}
-	// Literal-percent docs: a prefix "100%" must not act as a wildcard.
-	seedListDoc(t, db, ten, "pfx", "100%-a", "t", now, now)
-	seedListDoc(t, db, ten, "pfx", "100x-b", "t", now, now)
-
-	month, err := repo.List(context.Background(), scope, &cat, nil, "2026-08", "", "slug", "asc", 0, 0)
-	require.NoError(t, err)
-	require.Equal(t, []string{"2026-08-01", "2026-08-15"}, slugs(month))
-
-	year, err := repo.List(context.Background(), scope, &cat, nil, "2026", "", "slug", "asc", 0, 0)
-	require.NoError(t, err)
-	require.Equal(t, []string{"2026-08-01", "2026-08-15", "2026-09-01"}, slugs(year))
-
-	pfx := "pfx"
-	lit, err := repo.List(context.Background(), scope, &pfx, nil, `100\%`, "", "slug", "asc", 0, 0)
-	require.NoError(t, err)
-	require.Equal(t, []string{"100%-a"}, slugs(lit), "the % is literal, not a wildcard")
+	journal := func(db *gorm.DB, ten uuid.UUID) {
+		for _, s := range []string{"2026-08-01", "2026-08-15", "2026-09-01", "2025-12-31"} {
+			seedListDoc(t, db, ten, "journal", s, "t", now, now)
+		}
+	}
+	cases := []struct {
+		name       string
+		seed       func(db *gorm.DB, ten uuid.UUID)
+		category   string
+		slugPrefix string
+		subPrefix  string
+		want       []string
+		wantSubs   bool
+	}{
+		{"slug month", journal, "journal", "2026-08", "", []string{"2026-08-01", "2026-08-15"}, false},
+		{"slug year", journal, "journal", "2026", "", []string{"2026-08-01", "2026-08-15", "2026-09-01"}, false},
+		{"slug percent is literal", func(db *gorm.DB, ten uuid.UUID) {
+			seedListDoc(t, db, ten, "pfx", "100%-a", "t", now, now)
+			seedListDoc(t, db, ten, "pfx", "100x-b", "t", now, now)
+		}, "pfx", `100\%`, "", []string{"100%-a"}, false},
+		{"subcategory node and descendants, not sibling", func(db *gorm.DB, ten uuid.UUID) {
+			subcat(db, ten, "prompts", "a11s")
+			subcat(db, ten, "prompts", "a11s/platform")
+			subcat(db, ten, "prompts", "a11s/gaming")
+			subcat(db, ten, "prompts", "a11something")
+		}, "prompts", "", "a11s", []string{"a11s", "a11s/gaming", "a11s/platform"}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			db := openListPG(t)
+			repo := repository.NewDocumentRepository(db)
+			ten := listTenant(t, db)
+			c.seed(db, ten)
+			cat := c.category
+			got, err := repo.List(context.Background(), []uuid.UUID{ten}, &cat, nil, c.slugPrefix, c.subPrefix, "slug", "asc", 0, 0)
+			require.NoError(t, err)
+			if !c.wantSubs {
+				require.Equal(t, c.want, slugs(got))
+				return
+			}
+			subs := make([]string, len(got))
+			for i, d := range got {
+				require.NotNil(t, d.Subcategory)
+				subs[i] = *d.Subcategory
+			}
+			require.ElementsMatch(t, c.want, subs)
+		})
+	}
 }
 
 func TestList_OrderFieldsBothDirections(t *testing.T) {
@@ -147,32 +178,4 @@ func TestList_PagingOverNonUniqueSortKeyIsTotal(t *testing.T) {
 	for id, c := range seen {
 		require.Equal(t, 1, c, "row %s appeared %d times — the id tiebreaker must make paging total", id, c)
 	}
-}
-
-// TestList_SubcategoryPrefix: a subcategory prefix returns the node and its
-// descendants but not a sibling that merely shares a textual prefix.
-func TestList_SubcategoryPrefix(t *testing.T) {
-	db := openListPG(t)
-	repo := repository.NewDocumentRepository(db)
-	ten := listTenant(t, db)
-	scope := []uuid.UUID{ten}
-	cat := "prompts"
-	mk := func(sub string) {
-		s := sub
-		doc := &models.Document{ID: uuid.New(), TenantID: ten, Category: cat, Subcategory: &s, Slug: "root", Title: "t", DocType: "reference"}
-		require.NoError(t, db.Create(doc).Error)
-	}
-	mk("a11s")          // the node itself
-	mk("a11s/platform") // descendant
-	mk("a11s/gaming")   // descendant
-	mk("a11something")  // sibling sharing a textual prefix — must NOT match
-
-	got, err := repo.List(context.Background(), scope, &cat, nil, "", "a11s", "slug", "asc", 0, 0)
-	require.NoError(t, err)
-	subs := make([]string, len(got))
-	for i, d := range got {
-		require.NotNil(t, d.Subcategory)
-		subs[i] = *d.Subcategory
-	}
-	require.ElementsMatch(t, []string{"a11s", "a11s/gaming", "a11s/platform"}, subs, "node + descendants, not the sibling")
 }
