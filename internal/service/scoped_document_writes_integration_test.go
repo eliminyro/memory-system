@@ -59,8 +59,8 @@ func TestUpdateDocumentTitle_LeavesOtherColumnsAlone(t *testing.T) {
 	require.Equal(t, before.CreatedAt.UnixMicro(), after.CreatedAt.UnixMicro())
 }
 
-// Narrowing the write must not lose the timestamps the save used to move.
-func TestPutSection_StillAdvancesBothClocks(t *testing.T) {
+// Narrowing the write must not lose the updated_at move the save used to make.
+func TestPutSection_StillAdvancesUpdatedAt(t *testing.T) {
 	f := newAuthzFixture(t)
 	ctx := ctxFor(f.tenantA, f.subjA)
 	doc, _ := f.storeDoc(t, ctx, nil)
@@ -74,11 +74,6 @@ func TestPutSection_StillAdvancesBothClocks(t *testing.T) {
 
 	after := loadDoc(t, f, doc)
 	require.True(t, after.UpdatedAt.After(before.UpdatedAt), "the document changed")
-	require.NotNil(t, after.LastAccessedAt, "a write keeps the document warm against eviction")
-	if before.LastAccessedAt != nil {
-		require.False(t, after.LastAccessedAt.Before(*before.LastAccessedAt),
-			"the access clock must not go backwards")
-	}
 }
 
 func TestUpdateDocumentTitle_AdvancesUpdatedAt(t *testing.T) {

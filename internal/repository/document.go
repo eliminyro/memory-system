@@ -426,14 +426,9 @@ func (r *DocumentRepository) GenerateIndex(ctx context.Context, tenantIDs []uuid
 	return results, nil
 }
 
-// TouchAccessed day-granular bumps last_accessed_at=now() for the given docs,
-// skipping any already touched today so repeat same-day serves cost <=1 write
-// (D2). Empty input is a no-op. Plain []uuid.UUID + GORM IN ? matches the column.
-// TouchWritten records that a document was written: the change moves updated_at,
-// and the write itself is a liveness signal, so it keeps the document off the
-// access-cold path that eviction reads.
+// TouchWritten records that a document was written by moving updated_at.
 func (r *DocumentRepository) TouchWritten(ctx context.Context, tenantID, docID uuid.UUID) error {
-	const sql = `UPDATE documents SET updated_at = now(), last_accessed_at = now() WHERE id = ? AND tenant_id = ?`
+	const sql = `UPDATE documents SET updated_at = now() WHERE id = ? AND tenant_id = ?`
 	if err := r.db.WithContext(ctx).Exec(sql, docID, tenantID).Error; err != nil {
 		return fmt.Errorf("touch written: %w", err)
 	}
@@ -462,22 +457,6 @@ func (r *DocumentRepository) TouchUpdated(ctx context.Context, tenantID, docID u
 	const sql = `UPDATE documents SET updated_at = now() WHERE id = ? AND tenant_id = ?`
 	if err := r.db.WithContext(ctx).Exec(sql, docID, tenantID).Error; err != nil {
 		return fmt.Errorf("touch updated: %w", err)
-	}
-	return nil
-}
-
-func (r *DocumentRepository) TouchAccessed(ctx context.Context, docIDs []uuid.UUID) error {
-	if len(docIDs) == 0 {
-		return nil
-	}
-	const sql = `
-		UPDATE documents
-		SET last_accessed_at = now()
-		WHERE id IN ?
-		  AND (last_accessed_at IS NULL OR last_accessed_at < date_trunc('day', now()))
-	`
-	if err := r.db.WithContext(ctx).Exec(sql, docIDs).Error; err != nil {
-		return fmt.Errorf("touch accessed: %w", err)
 	}
 	return nil
 }

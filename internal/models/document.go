@@ -50,10 +50,10 @@ type Document struct {
 	// ArchiveReason names the lifecycle rule that archived the doc (empty until
 	// archived); carried into the deletion audit at hard-delete.
 	ArchiveReason string `gorm:"size:32" json:"archive_reason,omitempty"`
-	// LastAccessedAt is bumped when a search serves the doc's sections;
-	// COALESCE(last_accessed_at, created_at) drives access-recency eviction (D1).
+	// LastAccessedAt is no longer written or read; the column stays for existing
+	// databases. Eviction runs on created_at only.
 	LastAccessedAt *time.Time `json:"last_accessed_at,omitempty"`
-	// Pinned exempts the doc from access-based eviction regardless of age (D4).
+	// Pinned exempts the doc from eviction regardless of age.
 	Pinned bool `gorm:"not null;default:false" json:"pinned"`
 	// ContentHash is hex(sha256(raw markdown)); powers the write-guard exact-dup
 	// short-circuit. Nullable/unbackfilled — pre-migration docs fall to the centroid.

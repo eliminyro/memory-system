@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -268,5 +269,45 @@ func TestDocumentTitleAndDeleteConcurrentWithPutSection(t *testing.T) {
 			ordinals[s.Ordinal] = true
 		}
 		require.Len(t, ordinals, len(secs), "ordinals must be distinct")
+	}
+}
+
+// TestWritersNeverNeedSecondConnectionInsideTx guards the pool-exhaustion deadlock:
+// with a pool smaller than the number of concurrent writers, a transaction that
+// asks the pool for another connection while holding a row lock never finishes.
+func TestWritersNeverNeedSecondConnectionInsideTx(t *testing.T) {
+	f, _, ctx := newConcurrentFixture(t)
+	sqlDB, err := f.db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(3)
+
+	slug := "2026-11-21"
+	seed, err := f.svc.PutSection(ctx, "journal", nil, slug, "09:00", "seed", nil)
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			switch i % 3 {
+			case 0:
+				_, _ = f.svc.PutSection(ctx, "journal", nil, slug, fmt.Sprintf("10:%02d", i), "entry", nil)
+			case 1:
+				_, _ = f.svc.UpdateDocumentTitle(ctx, seed.Document.ID, fmt.Sprintf("t%d", i), nil)
+			default:
+				_ = f.svc.DeleteDocument(ctx, "journal", nil, slug, nil)
+			}
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	close(start)
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("writers hung: a transaction is waiting for a second pool connection")
 	}
 }

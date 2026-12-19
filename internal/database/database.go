@@ -299,6 +299,15 @@ func migrateInTx(tx *gorm.DB, provider, model string, dimensions int, corpusPopu
 			FOR EACH ROW EXECUTE FUNCTION notify_config_change('%s')`, models.DocTypePoliciesNotifyChannel),
 	)
 
+	// import_jobs: wake idle workers when a job is queued (insert or requeue).
+	schemaDDL = append(schemaDDL,
+		`DROP TRIGGER IF EXISTS import_jobs_notify ON import_jobs`,
+		fmt.Sprintf(`CREATE TRIGGER import_jobs_notify
+			AFTER INSERT OR UPDATE OF status ON import_jobs
+			FOR EACH ROW WHEN (NEW.status = 'queued')
+			EXECUTE FUNCTION notify_config_change('%s')`, models.ImportJobsNotifyChannel),
+	)
+
 	for _, m := range schemaDDL {
 		if err := tx.Exec(m).Error; err != nil {
 			return fmt.Errorf("schema ddl: %w", err)
