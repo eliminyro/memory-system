@@ -1,7 +1,6 @@
-# goreleaser builds the release binaries, archives, checksums, SBOMs, and the
-# GitHub Release with a grouped changelog. The multi-arch container image is
-# built and pushed separately by the release workflow (docker buildx + the
-# existing Dockerfile). See docs / release.yml.
+# goreleaser builds the release binaries, archives, checksums, SBOMs, the
+# multi-arch container image (from the same binaries), and the GitHub Release
+# with a grouped changelog. See release.yml.
 version: 2
 
 project_name: memory-system
@@ -19,7 +18,7 @@ builds:
     goarch: [amd64, arm64]
     ldflags:
       - -s -w
-      - -X github.com/eliminyro/memory-system/internal/version.Version={{ .Version }}
+      - -X github.com/eliminyro/memory-system/internal/version.Version={{ .Tag }}
       - -X github.com/eliminyro/memory-system/internal/version.Commit={{ .FullCommit }}
       - -X github.com/eliminyro/memory-system/internal/version.Date={{ .Date }}
 
@@ -34,6 +33,25 @@ checksum:
 
 sboms:
   - artifacts: archive
+
+# The image reuses the linux binaries above (Dockerfile.release only COPYs them).
+# GHCR is canonical; the Docker Hub mirror is listed only when DOCKERHUB_ENABLED
+# is "true" (empty entries are dropped).
+dockers_v2:
+  - id: memory-system
+    ids: [memory-mcp]
+    dockerfile: Dockerfile.release
+    platforms: [linux/amd64, linux/arm64]
+    images:
+      - 'ghcr.io/{{ tolower .Env.GITHUB_REPOSITORY }}'
+      - '{{ if eq (index .Env "DOCKERHUB_ENABLED") "true" }}docker.io/eliminyro/memory-system{{ end }}'
+    tags:
+      - "{{ .Tag }}"
+      - latest
+      - "{{ .FullCommit }}"
+    sbom: true
+    flags:
+      - --provenance=mode=max
 
 snapshot:
   version_template: "{{ incpatch .Version }}-snapshot-{{ .ShortCommit }}"
@@ -66,7 +84,7 @@ release:
     owner: eliminyro
     name: memory-system
   # Draft-gated so a maintainer reviews/edits the notes before publishing
-  # (design D4). The multi-arch image is pushed by the workflow's buildx step
-  # regardless of draft state, and archives/checksums/SBOMs attach to the draft.
+  # (design D4). The multi-arch image is pushed regardless of draft state, and
+  # archives/checksums/SBOMs attach to the draft.
   draft: true
   prerelease: auto
