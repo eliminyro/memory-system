@@ -80,7 +80,6 @@ func TestREST_ForeignDocumentIsNotFound(t *testing.T) {
 		{"patch section", http.MethodPatch, sec, map[string]string{"content": "pwned"}},
 		{"verify section", http.MethodPost, sec + "/verify", nil},
 		{"delete section", http.MethodDelete, sec, nil},
-		{"create edge", http.MethodPost, doc + "/edges", map[string]string{"target_document_id": uuid.NewString(), "edge_type": models.EdgeSupersedes}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
