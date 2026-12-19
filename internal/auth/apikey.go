@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 )
 
 const apiKeyPrefix = "mmcp_"
+
+// ErrInvalidKey means the key is unknown, revoked or expired. Any other
+// ValidateKey error is an infrastructure failure, not a bad credential.
+var ErrInvalidKey = errors.New("invalid or revoked API key")
 
 // GenerateAPIKey creates a new random API key.
 // Returns the plaintext key (to show once) and its SHA-256 hash (to store).
@@ -81,7 +86,10 @@ func (v *APIKeyValidator) ValidateKey(ctx context.Context, key string) (KeyInfo,
 	if err := v.db.WithContext(ctx).
 		Where("key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())", hash).
 		First(&ak).Error; err != nil {
-		return KeyInfo{}, fmt.Errorf("invalid or revoked API key")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return KeyInfo{}, ErrInvalidKey
+		}
+		return KeyInfo{}, fmt.Errorf("look up API key: %w", err)
 	}
 	// Best-effort last-used stamp for the admin listing — never fail auth on it.
 	// Throttled to at most ~once/minute via a staleness predicate: without it,

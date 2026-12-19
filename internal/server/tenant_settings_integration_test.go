@@ -80,7 +80,7 @@ func TestTenantSettings_MetricsEnabledThroughSelfService(t *testing.T) {
 	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(tenant.ID, mgr)))
 	recW := httptest.NewRecorder()
 	f.h.mux().ServeHTTP(recW, ctxJSONReq(http.MethodPatch, base, userCtx(tenant.ID, mgr), map[string]any{"metrics_enabled": false}))
-	require.Equal(t, http.StatusBadRequest, recW.Code, recW.Body.String())
+	require.Equal(t, http.StatusForbidden, recW.Code, recW.Body.String())
 }
 
 // TestTenantSettings_SystemAdminReadAndWrite proves a system admin reads and
@@ -106,8 +106,8 @@ func TestTenantSettings_SystemAdminReadAndWrite(t *testing.T) {
 }
 
 // TestTenantSettings_MemberReadRefused proves a plain member (no manage rights)
-// cannot read settings: the CanManageTenant gate refuses, surfacing as 400
-// (ErrInvalidInput via writeErr) with no settings body.
+// cannot read settings: the CanManageTenant gate refuses, surfacing as 403
+// (ErrForbidden via writeErr) with no settings body.
 func TestTenantSettings_MemberReadRefused(t *testing.T) {
 	f := newWriteAPIFixture(t)
 	tenant, err := f.svc.CreateTenant(f.adminCtx, "set-mem-"+uuid.NewString(), "", models.TenantTypeShared)
@@ -119,11 +119,11 @@ func TestTenantSettings_MemberReadRefused(t *testing.T) {
 	rec := httptest.NewRecorder()
 	f.h.mux().ServeHTTP(rec, ctxJSONReq(http.MethodGet, "/tenants/"+tenant.ID.String()+"/settings",
 		userCtx(tenant.ID, memTU.ID.String()), nil))
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 }
 
 // TestTenantSettings_AdminOnlyLock proves the self-service lock: under
-// admin_only, a non-admin manager may still READ but its WRITE is refused (400),
+// admin_only, a non-admin manager may still READ but its WRITE is refused (403),
 // while a system admin write is allowed.
 func TestTenantSettings_AdminOnlyLock(t *testing.T) {
 	f := newWriteAPIFixture(t)
@@ -151,7 +151,7 @@ func TestTenantSettings_AdminOnlyLock(t *testing.T) {
 	f.h.mux().ServeHTTP(recW, ctxJSONReq(http.MethodPatch, base, userCtx(tenant.ID, mgr), map[string]any{
 		"duplicate_guard": true,
 	}))
-	require.Equal(t, http.StatusBadRequest, recW.Code, recW.Body.String())
+	require.Equal(t, http.StatusForbidden, recW.Code, recW.Body.String())
 
 	// System admin still allowed.
 	recAdm := httptest.NewRecorder()

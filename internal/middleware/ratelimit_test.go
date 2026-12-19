@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -48,6 +49,14 @@ func TestRateLimit_OverLimitReturns429(t *testing.T) {
 	}
 	if rec.Header().Get("Retry-After") == "" {
 		t.Errorf("429 response missing Retry-After header")
+	}
+	// API clients parse every error as JSON {"error": ...}.
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("429 Content-Type = %q, want application/json", ct)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] != "rate limit exceeded" {
+		t.Errorf("429 body = %q, want JSON {\"error\":\"rate limit exceeded\"}", rec.Body.String())
 	}
 }
 

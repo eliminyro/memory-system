@@ -70,8 +70,8 @@ func TestGuestDocumentAccess(t *testing.T) {
 	sec := byID.Sections[0].ID
 	edited := "edited " + token
 	_, err = f.svc.UpdateSection(guestCtx, sec, &edited, nil, false, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
-	require.ErrorIs(t, f.svc.MarkVerified(guestCtx, sec, nil), apperr.ErrInvalidInput, "a viewer cannot verify")
+	require.ErrorIs(t, err, apperr.ErrForbidden)
+	require.ErrorIs(t, f.svc.MarkVerified(guestCtx, sec, nil), apperr.ErrForbidden, "a viewer cannot verify")
 
 	require.NoError(t, f.store.Write(guestCtx, authzseed.DocumentEditor(sharedID, f.subjA)))
 	_, err = f.svc.UpdateSection(guestCtx, sec, &edited, nil, false, nil)

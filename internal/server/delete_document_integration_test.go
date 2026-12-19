@@ -39,7 +39,7 @@ func createDoc(t *testing.T, f *writeAPIFixture, ctx context.Context, tenantID *
 // READ a common-pool document at the SAME path P, issues DELETE by the
 // common-pool document's id. The fixed handler deletes by id against the doc's
 // OWNING tenant: the common-pool doc requires document#editor (which the caller
-// lacks) so the delete is refused (400) and NOTHING is deleted. The pre-fix code
+// lacks) so the delete is refused (403) and NOTHING is deleted. The pre-fix code
 // re-resolved path P against the caller's home tenant and silently deleted the
 // caller's OWN home-tenant doc (204).
 func TestDeleteDocumentByID_HomePathCollisionDoesNotDeleteWrongDoc(t *testing.T) {
@@ -67,7 +67,7 @@ func TestDeleteDocumentByID_HomePathCollisionDoesNotDeleteWrongDoc(t *testing.T)
 	// Caller (home = A, no editor on the common pool) deletes by the common doc's id.
 	rec := httptest.NewRecorder()
 	f.h.mux().ServeHTTP(rec, ctxJSONReq(http.MethodDelete, "/documents/"+xID.String(), userCtx(tenantA.ID, subj), nil))
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 
 	// The caller's own home-tenant doc Y must be UNTOUCHED (the pre-fix bug deleted it).
 	var yCount int64

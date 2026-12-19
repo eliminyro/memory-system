@@ -14,6 +14,7 @@ import (
 	"github.com/eliminyro/memory-system/internal/auth"
 	"github.com/eliminyro/memory-system/internal/authz"
 	"github.com/eliminyro/memory-system/internal/authzseed"
+	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/repository"
 	"github.com/eliminyro/memory-system/internal/service"
@@ -143,4 +144,25 @@ func TestAdminOpsFailClosedWithoutAdmin(t *testing.T) {
 	require.Error(t, err)
 	_, err = svc.CreateTenant(context.Background(), "nope", "")
 	require.Error(t, err)
+}
+
+// A database failure while looking up a user or tenant is an internal error, not
+// "not found": a canceled context stands in for an outage.
+func TestLookupFailuresAreNotReportedAsNotFound(t *testing.T) {
+	db := openServicePG(t)
+	svc := newAdminTestSvc(db, authz.NewPostgresStore(db))
+	canceled, cancel := context.WithCancel(auth.WithTenantID(auth.WithLocalAdmin(context.Background()), models.BootstrapTenantID))
+	cancel()
+
+	_, err := svc.UpdateTenantUserRole(canceled, "nobody@example.com", models.TenantUserRoleAdmin)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, apperr.ErrNotFound)
+
+	require.NotErrorIs(t, svc.RevokeTenantUser(canceled, "nobody@example.com"), apperr.ErrNotFound)
+
+	tid := models.BootstrapTenantID
+	_, err = svc.GetCleanupQueue(canceled, 10, false, &tid)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, apperr.ErrNotFound)
+	require.NotErrorIs(t, err, apperr.ErrInvalidInput)
 }

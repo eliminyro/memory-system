@@ -450,10 +450,10 @@ func (s *MemoryService) resolveTenant(ctx context.Context, overrideID *uuid.UUID
 		return tid, nil
 	}
 	if !s.isAdmin(ctx) {
-		return uuid.Nil, fmt.Errorf("%w: tenant_id override requires admin privileges", apperr.ErrInvalidInput)
+		return uuid.Nil, fmt.Errorf("%w: tenant_id override requires admin privileges", apperr.ErrForbidden)
 	}
 	if _, err := s.tenants.GetByID(ctx, *overrideID); err != nil {
-		return uuid.Nil, fmt.Errorf("%w: target tenant %s not found", apperr.ErrInvalidInput, overrideID)
+		return uuid.Nil, err
 	}
 	return *overrideID, nil
 }
@@ -472,10 +472,10 @@ func (s *MemoryService) resolveWriteScope(ctx context.Context, overrideID *uuid.
 		return tid, nil
 	}
 	if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeTenant, overrideID.String(), floor) {
-		return uuid.Nil, fmt.Errorf("%w: write access required on tenant %s", apperr.ErrInvalidInput, overrideID)
+		return uuid.Nil, s.denyTenant(ctx, *overrideID, fmt.Sprintf("write access required on tenant %s", overrideID))
 	}
 	if _, err := s.tenants.GetByID(ctx, *overrideID); err != nil {
-		return uuid.Nil, fmt.Errorf("%w: target tenant %s not found", apperr.ErrInvalidInput, overrideID)
+		return uuid.Nil, err
 	}
 	return *overrideID, nil
 }
@@ -511,7 +511,11 @@ func (s *MemoryService) requireSelfService(ctx context.Context, tenant *models.T
 	if s.authorize(ctx, authz.TypeTenant, tenant.ID.String(), need) {
 		return nil
 	}
-	return fmt.Errorf("%w: self-service is restricted to admins on this tenant", apperr.ErrInvalidInput)
+	msg := "manager access required on this tenant"
+	if need == authz.RelAdmin {
+		msg = "self-service is restricted to admins on this tenant"
+	}
+	return s.denyTenant(ctx, tenant.ID, msg)
 }
 
 // tenantSettings holds per-tenant feature toggles. When the tenants repo is
@@ -1283,7 +1287,7 @@ func (s *MemoryService) MarkVerified(ctx context.Context, sectionID uuid.UUID, o
 		return err
 	}
 	if !s.authorize(ctx, authz.TypeDocument, section.DocumentID.String(), authz.RelEditor) {
-		return fmt.Errorf("%w: not authorized to verify section %s", apperr.ErrInvalidInput, sectionID)
+		return fmt.Errorf("%w: not authorized to verify section %s", apperr.ErrForbidden, sectionID)
 	}
 	if err := s.sections.MarkVerified(ctx, tid, sectionID, guest...); err != nil {
 		return err
@@ -1744,7 +1748,7 @@ func (s *MemoryService) UpdateSection(ctx context.Context, sectionID uuid.UUID, 
 
 	if section.Document != nil && section.Document.TenantID != tid &&
 		!s.authorize(ctx, authz.TypeDocument, section.DocumentID.String(), authz.RelEditor) {
-		return nil, fmt.Errorf("%w: cannot update common pool section", apperr.ErrInvalidInput)
+		return nil, fmt.Errorf("%w: cannot update common pool section", apperr.ErrForbidden)
 	}
 
 	// Snapshot prior state on the doc's OWNING tenant (a common-pool edit's home
@@ -1910,7 +1914,7 @@ func (s *MemoryService) UpdateDocumentTitle(ctx context.Context, docID uuid.UUID
 		return nil, fmt.Errorf("get document: %w", err)
 	}
 	if doc.TenantID != tid && !s.authorize(ctx, authz.TypeDocument, doc.ID.String(), authz.RelEditor) {
-		return nil, fmt.Errorf("%w: cannot update common pool document", apperr.ErrInvalidInput)
+		return nil, fmt.Errorf("%w: cannot update common pool document", apperr.ErrForbidden)
 	}
 
 	recordHistory := s.historyEnabledFor(ctx, doc.TenantID)
@@ -1974,7 +1978,7 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 		// The fetch spans the common pool too, so a foreign (non-tid) doc still
 		// needs manager+ on its OWNING tenant — never a mere member/editor.
 		if !s.CanManageTenant(ctx, doc.TenantID) {
-			return fmt.Errorf("%w: manager grant required to delete document", apperr.ErrInvalidInput)
+			return fmt.Errorf("%w: manager grant required to delete document", apperr.ErrForbidden)
 		}
 
 		// Lock, then re-read so the snapshot and the delete see the same sections.
@@ -2040,7 +2044,7 @@ func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, ov
 	// The read scope spans other readable tenants, so a foreign (non-tid) doc
 	// still needs manager+ on its OWNING tenant — never a mere member/editor.
 	if !s.CanManageTenant(ctx, doc.TenantID) {
-		return fmt.Errorf("%w: manager grant required to delete document %s", apperr.ErrInvalidInput, id)
+		return fmt.Errorf("%w: manager grant required to delete document %s", apperr.ErrForbidden, id)
 	}
 
 	recordHistory := s.historyEnabledFor(ctx, doc.TenantID)
@@ -2108,7 +2112,7 @@ func (s *MemoryService) DeleteSection(ctx context.Context, sectionID uuid.UUID, 
 		owner = section.Document.TenantID
 	}
 	if !s.CanManageTenant(ctx, owner) {
-		return fmt.Errorf("%w: manager grant required to delete section", apperr.ErrInvalidInput)
+		return fmt.Errorf("%w: manager grant required to delete section", apperr.ErrForbidden)
 	}
 
 	// The doc-delete filters by owning tenant; use the section's document tenant
@@ -2271,9 +2275,37 @@ func (s *MemoryService) labelDocumentTenants(ctx context.Context, docs []models.
 
 func (s *MemoryService) requireAdmin(ctx context.Context) error {
 	if !s.isAdmin(ctx) {
-		return fmt.Errorf("%w: admin privileges required", apperr.ErrInvalidInput)
+		return fmt.Errorf("%w: admin privileges required", apperr.ErrForbidden)
 	}
 	return nil
+}
+
+// canViewTenant reports whether the caller can see the tenant at all: their own
+// context tenant and the common pool always count.
+func (s *MemoryService) canViewTenant(ctx context.Context, id uuid.UUID) bool {
+	return s.isAdmin(ctx) || id == auth.TenantIDFromContext(ctx) || id == models.BootstrapTenantID ||
+		s.authorize(ctx, authz.TypeTenant, id.String(), authz.RelViewer)
+}
+
+// DenyTenantAction builds the denial for an action the caller may not take on a
+// tenant: not found when they cannot see it, forbidden when they can.
+func (s *MemoryService) DenyTenantAction(ctx context.Context, id uuid.UUID, msg string) error {
+	return s.denyTenant(ctx, id, msg)
+}
+
+func (s *MemoryService) denyTenant(ctx context.Context, id uuid.UUID, msg string) error {
+	if !s.canViewTenant(ctx, id) {
+		return fmt.Errorf("%w: tenant %s", apperr.ErrNotFound, id)
+	}
+	return fmt.Errorf("%w: %s", apperr.ErrForbidden, msg)
+}
+
+// denyDocument is denyTenant for a document: unreadable means not found.
+func (s *MemoryService) denyDocument(ctx context.Context, id uuid.UUID, msg string) error {
+	if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeDocument, id.String(), authz.RelViewer) {
+		return fmt.Errorf("%w: document %s", apperr.ErrNotFound, id)
+	}
+	return fmt.Errorf("%w: %s", apperr.ErrForbidden, msg)
 }
 
 func (s *MemoryService) ListTenants(ctx context.Context) ([]models.Tenant, error) {
@@ -2757,27 +2789,27 @@ func (s *MemoryService) UpdateTenantUserRole(ctx context.Context, email, role st
 	if _, ok := models.ValidTenantUserRoles[role]; !ok {
 		return nil, fmt.Errorf("%w: role must be member, admin, or owner", apperr.ErrInvalidInput)
 	}
-	var tu models.TenantUser
-	if err := s.db.WithContext(ctx).Where("email = ?", email).First(&tu).Error; err != nil {
-		return nil, fmt.Errorf("%w: no user mapping for %s", apperr.ErrNotFound, email)
+	tu, err := s.tenantUserByEmail(ctx, email)
+	if err != nil {
+		return nil, err
 	}
 	if tu.Role == role {
-		return &tu, nil // idempotent
+		return tu, nil // idempotent
 	}
 
 	// No authz store: keep the historical DB-only path (no tuples to reconcile).
 	if s.authz == nil {
-		if err := s.db.WithContext(ctx).Model(&tu).Update("role", role).Error; err != nil {
+		if err := s.db.WithContext(ctx).Model(tu).Update("role", role).Error; err != nil {
 			return nil, fmt.Errorf("update tenant_user role: %w", err)
 		}
 		tu.Role = role
-		return &tu, nil
+		return tu, nil
 	}
 
 	// The role UPDATE and all tuple writes/deletes are all-or-nothing: the tuples go
 	// through a store bound to the transaction, so a failure rolls back the row and
 	// the tuples together and a committed role always matches its tuples.
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.TenantUser{}).Where("id = ?", tu.ID).Update("role", role).Error; err != nil {
 			return fmt.Errorf("update tenant_user role: %w", err)
 		}
@@ -2803,7 +2835,7 @@ func (s *MemoryService) UpdateTenantUserRole(ctx context.Context, email, role st
 		return nil, err
 	}
 	tu.Role = role
-	return &tu, nil
+	return tu, nil
 }
 
 // RevokeTenantUser removes a user's email->tenant mapping and its membership
@@ -2812,14 +2844,14 @@ func (s *MemoryService) RevokeTenantUser(ctx context.Context, email string) erro
 	if err := s.requireAdmin(ctx); err != nil {
 		return err
 	}
-	var tu models.TenantUser
-	if err := s.db.WithContext(ctx).Where("email = ?", email).First(&tu).Error; err != nil {
-		return fmt.Errorf("%w: no user mapping for %s", apperr.ErrNotFound, email)
+	tu, err := s.tenantUserByEmail(ctx, email)
+	if err != nil {
+		return err
 	}
 
 	// No authz store: keep the historical DB-only delete (no tuples to reconcile).
 	if s.authz == nil {
-		if err := s.db.WithContext(ctx).Delete(&tu).Error; err != nil {
+		if err := s.db.WithContext(ctx).Delete(tu).Error; err != nil {
 			return fmt.Errorf("delete tenant_user: %w", err)
 		}
 		return nil
@@ -2827,7 +2859,7 @@ func (s *MemoryService) RevokeTenantUser(ctx context.Context, email string) erro
 
 	// The row delete and its tuple removals are all-or-nothing (mirrors
 	// UpdateTenantUserRole): the tuple deletes run on a transaction-bound store.
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("id = ?", tu.ID).Delete(&models.TenantUser{}).Error; err != nil {
 			return fmt.Errorf("delete tenant_user: %w", err)
 		}
@@ -2985,9 +3017,18 @@ func (s *MemoryService) accessibleTenants(ctx context.Context, floor string) ([]
 // globally unique. Not found is an error; the ACL surface never auto-creates
 // tenant_users rows (that's GrantTenantUser's job).
 func (s *MemoryService) resolveSubjectByEmail(ctx context.Context, email string) (*models.TenantUser, error) {
+	return s.tenantUserByEmail(ctx, email)
+}
+
+// tenantUserByEmail maps only a missing row to not found; any other lookup
+// error stays an internal error.
+func (s *MemoryService) tenantUserByEmail(ctx context.Context, email string) (*models.TenantUser, error) {
 	var tu models.TenantUser
 	if err := s.db.WithContext(ctx).Where("email = ?", email).First(&tu).Error; err != nil {
-		return nil, fmt.Errorf("%w: no user mapping for %s", apperr.ErrNotFound, email)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w: no user mapping for %s", apperr.ErrNotFound, email)
+		}
+		return nil, fmt.Errorf("find tenant_user: %w", err)
 	}
 	return &tu, nil
 }
@@ -3098,7 +3139,7 @@ func (s *MemoryService) GrantTenantAccess(ctx context.Context, tenantID uuid.UUI
 		return fmt.Errorf("%w: relation must be viewer, member, or manager", apperr.ErrInvalidRelation)
 	}
 	if !s.canGrantTenantRelation(ctx, tenantID, relation) {
-		return fmt.Errorf("%w: not authorized to grant %s on tenant %s", apperr.ErrInvalidInput, relation, tenantID)
+		return s.denyTenant(ctx, tenantID, fmt.Sprintf("not authorized to grant %s on tenant %s", relation, tenantID))
 	}
 	// Operation-validity: a personal tenant takes no tenant-level grants (single
 	// owner). Document-level guest grants stay allowed (see GrantDocumentAccess).
@@ -3131,7 +3172,7 @@ func (s *MemoryService) RevokeTenantAccess(ctx context.Context, tenantID uuid.UU
 		return fmt.Errorf("%w: relation must be viewer, member, or manager", apperr.ErrInvalidRelation)
 	}
 	if !s.canGrantTenantRelation(ctx, tenantID, relation) {
-		return fmt.Errorf("%w: not authorized to revoke %s on tenant %s", apperr.ErrInvalidInput, relation, tenantID)
+		return s.denyTenant(ctx, tenantID, fmt.Sprintf("not authorized to revoke %s on tenant %s", relation, tenantID))
 	}
 	tu, err := s.resolveSubjectByEmail(ctx, email)
 	if err != nil {
@@ -3175,7 +3216,7 @@ func (s *MemoryService) GrantDocumentAccess(ctx context.Context, docID uuid.UUID
 		return err
 	}
 	if !s.CanManageTenant(ctx, tenantID) {
-		return fmt.Errorf("%w: not authorized to manage document %s", apperr.ErrInvalidInput, docID)
+		return s.denyDocument(ctx, docID, fmt.Sprintf("not authorized to manage document %s", docID))
 	}
 	tu, err := s.resolveSubjectByEmail(ctx, email)
 	if err != nil {
@@ -3201,7 +3242,7 @@ func (s *MemoryService) RevokeDocumentAccess(ctx context.Context, docID uuid.UUI
 		return err
 	}
 	if !s.CanManageTenant(ctx, tenantID) {
-		return fmt.Errorf("%w: not authorized to manage document %s", apperr.ErrInvalidInput, docID)
+		return s.denyDocument(ctx, docID, fmt.Sprintf("not authorized to manage document %s", docID))
 	}
 	tu, err := s.resolveSubjectByEmail(ctx, email)
 	if err != nil {
@@ -3290,7 +3331,7 @@ func (s *MemoryService) listGrants(ctx context.Context, objectType, objectID str
 // the whole list.
 func (s *MemoryService) ListTenantGrants(ctx context.Context, tenantID uuid.UUID) ([]Grant, error) {
 	if !s.CanManageTenant(ctx, tenantID) {
-		return nil, fmt.Errorf("%w: not authorized to list grants for tenant %s", apperr.ErrInvalidInput, tenantID)
+		return nil, s.denyTenant(ctx, tenantID, fmt.Sprintf("not authorized to list grants for tenant %s", tenantID))
 	}
 	if s.authz == nil {
 		return nil, nil
@@ -3307,7 +3348,7 @@ func (s *MemoryService) ListDocumentGrants(ctx context.Context, docID uuid.UUID)
 		return nil, err
 	}
 	if !s.CanManageTenant(ctx, tenantID) {
-		return nil, fmt.Errorf("%w: not authorized to list grants for document %s", apperr.ErrInvalidInput, docID)
+		return nil, s.denyDocument(ctx, docID, fmt.Sprintf("not authorized to list grants for document %s", docID))
 	}
 	if s.authz == nil {
 		return nil, nil
@@ -3406,7 +3447,7 @@ func (s *MemoryService) UpdateTenantSettings(ctx context.Context, tenantID uuid.
 	// effective policy, and return without touching the DB or the audit log.
 	if duplicateGuard == nil && duplicateThreshold == nil && !clearDuplicateThreshold && cleanupScanEnabled == nil && metricsEnabled == nil {
 		if !s.CanManageTenant(ctx, tenantID) {
-			return nil, fmt.Errorf("%w: not authorized to view this tenant's settings", apperr.ErrInvalidInput)
+			return nil, s.denyTenant(ctx, tenantID, "not authorized to view this tenant's settings")
 		}
 		tenant.EffectivePolicy = tenant.EffectiveSelfServicePolicy(s.effectiveSelfServicePolicyDefault())
 		return tenant, nil
@@ -3522,7 +3563,7 @@ func (s *MemoryService) DeleteTenant(ctx context.Context, id uuid.UUID) error {
 		return err
 	}
 	if id == models.BootstrapTenantID {
-		return fmt.Errorf("%w: cannot delete the bootstrap tenant", apperr.ErrInvalidInput)
+		return fmt.Errorf("%w: cannot delete the bootstrap tenant", apperr.ErrForbidden)
 	}
 	return s.tenants.Delete(ctx, id)
 }
@@ -3572,10 +3613,10 @@ func (s *MemoryService) resolveKeySubject(ctx context.Context, tenantID uuid.UUI
 	if !isSysAdmin {
 		subj, ok := auth.SubjectFromContext(ctx)
 		if !ok || subj.ID == "" || strings.HasPrefix(subj.ID, authz.ServicePrincipalPrefix) {
-			return "", fmt.Errorf("%w: cannot determine caller user for key creation", apperr.ErrInvalidInput)
+			return "", fmt.Errorf("%w: cannot determine caller user for key creation", apperr.ErrForbidden)
 		}
 		if want != "" && want != subj.ID {
-			return "", fmt.Errorf("%w: only a system admin may pin an API key to another subject", apperr.ErrInvalidInput)
+			return "", fmt.Errorf("%w: only a system admin may pin an API key to another subject", apperr.ErrForbidden)
 		}
 		return subj.ID, nil
 	}
@@ -3787,7 +3828,7 @@ func (s *MemoryService) GetRelated(ctx context.Context, documentID uuid.UUID, li
 		return []repository.RelatedResult{}, nil // non-readable filter target
 	}
 	if !s.authorize(ctx, authz.TypeDocument, documentID.String(), authz.RelViewer) {
-		return nil, fmt.Errorf("%w: not authorized for document %s", apperr.ErrInvalidInput, documentID)
+		return nil, fmt.Errorf("%w: document %s", apperr.ErrNotFound, documentID)
 	}
 	guest, err := s.guestDocIDs(ctx, overrideID)
 	if err != nil {
@@ -3874,19 +3915,19 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 		return nil, fmt.Errorf("%w: cross-tenant edges are not allowed", apperr.ErrInvalidInput)
 	}
 	if !s.authorize(ctx, authz.TypeDocument, sourceID.String(), authz.RelEditor) {
-		return nil, fmt.Errorf("%w: not authorized to add edges from document %s", apperr.ErrInvalidInput, sourceID)
+		return nil, s.denyDocument(ctx, sourceID, fmt.Sprintf("not authorized to add edges from document %s", sourceID))
 	}
 	targetRel := authz.RelViewer
 	if edgeType == models.EdgeSupersedes {
 		targetRel = authz.RelEditor
 	}
 	if !s.authorize(ctx, authz.TypeDocument, targetID.String(), targetRel) {
-		return nil, fmt.Errorf("%w: not authorized on target document %s", apperr.ErrInvalidInput, targetID)
+		return nil, s.denyDocument(ctx, targetID, fmt.Sprintf("not authorized on target document %s", targetID))
 	}
 	// Superseding archives the target and deletes its sections, so it takes the
 	// manager floor like a delete.
 	if edgeType == models.EdgeSupersedes && !s.CanManageTenant(ctx, target.TenantID) {
-		return nil, fmt.Errorf("%w: manager access required to supersede document %s", apperr.ErrInvalidInput, targetID)
+		return nil, fmt.Errorf("%w: manager access required to supersede document %s", apperr.ErrForbidden, targetID)
 	}
 
 	subj, _ := s.actorFields(ctx)
@@ -3966,7 +4007,7 @@ func (s *MemoryService) ListDocumentEdges(ctx context.Context, docID uuid.UUID, 
 		return nil, fmt.Errorf("%w: document %s", apperr.ErrNotFound, docID)
 	}
 	if !s.authorize(ctx, authz.TypeDocument, docID.String(), authz.RelViewer) {
-		return nil, fmt.Errorf("%w: not authorized for document %s", apperr.ErrInvalidInput, docID)
+		return nil, fmt.Errorf("%w: document %s", apperr.ErrNotFound, docID)
 	}
 	// Restrict the OTHER endpoint to the caller's read scope so a doc-only guest
 	// can't see a sibling's path/title in a tenant they cannot read.
@@ -4131,7 +4172,10 @@ func (s *MemoryService) DeleteEdge(ctx context.Context, edgeID uuid.UUID, overri
 		return err
 	}
 	if !s.authorize(ctx, authz.TypeDocument, edge.SourceDocumentID.String(), authz.RelEditor) {
-		return fmt.Errorf("%w: not authorized to delete edge %s", apperr.ErrInvalidInput, edgeID)
+		if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeDocument, edge.SourceDocumentID.String(), authz.RelViewer) {
+			return fmt.Errorf("%w: edge %s", apperr.ErrNotFound, edgeID)
+		}
+		return fmt.Errorf("%w: not authorized to delete edge %s", apperr.ErrForbidden, edgeID)
 	}
 	n, err := s.edges.Delete(ctx, edgeID)
 	if err != nil {

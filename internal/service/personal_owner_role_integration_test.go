@@ -135,15 +135,15 @@ func TestOwnerSelfServiceAPIKey(t *testing.T) {
 	require.False(t, svc.IsAdmin(ctxFor(personal.ID, *key2.SubjectID)), "owner-minted key is not a system admin even when svc:<tenant> is")
 
 	// Owner may NOT pin a key to an explicit foreign subject.
-	foreign := authz.ServicePrincipalID(uuid.NewString())
+	foreign := "user-" + uuid.NewString()
 	_, _, err = svc.CreateAPIKey(ownerCtx, personal.ID, "pin", &foreign, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "a non-system-admin owner may not pin a foreign subject")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "a non-system-admin owner may not pin a foreign subject")
 
 	// Owner has no rights on a shared tenant.
 	shared, err := svc.CreateTenant(adminCtx, "shared-"+uuid.NewString(), "", models.TenantTypeShared)
 	require.NoError(t, err)
 	_, _, err = svc.CreateAPIKey(ownerCtx, shared.ID, "x", nil, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "owner cannot create a key on a shared tenant")
+	require.ErrorIs(t, err, apperr.ErrNotFound, "owner cannot see, so cannot key, a shared tenant")
 
 	// System admin behavior unchanged: create + pin a foreign subject on a personal tenant.
 	pinned := ownerTU.ID.String()

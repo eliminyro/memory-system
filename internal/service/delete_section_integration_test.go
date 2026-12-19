@@ -76,13 +76,13 @@ func TestDeleteSectionLastRemovesDocument(t *testing.T) {
 }
 
 // TestDeleteSectionNonEditorRefused: a non-admin cannot delete an in-scope
-// common-pool section (same ErrInvalidInput as update_section); it is unchanged.
+// common-pool section (same ErrForbidden as update_section); it is unchanged.
 func TestDeleteSectionNonEditorRefused(t *testing.T) {
 	f := newAuthzFixture(t)
 	user := ctxFor(f.tenantA, f.subjA)
 
 	err := f.svc.DeleteSection(user, f.secC, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "non-editor common-pool delete refused")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "non-editor common-pool delete refused")
 	require.Equal(t, int64(1), countRows(t, f, &models.Section{}, f.secC), "section unchanged")
 }
 

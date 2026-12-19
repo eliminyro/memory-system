@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 )
 
@@ -15,7 +17,7 @@ type KeyValidator interface {
 // APIKeyMiddleware validates the Bearer token and injects the tenant ID into
 // the request context. On rejection it writes an RFC 6750 §3 response (401,
 // JSON error/error_description); the WWW-Authenticate challenge is added by an
-// outer middleware.
+// outer middleware. A failed key lookup that is not "unknown key" answers 500.
 func APIKeyMiddleware(validator KeyValidator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,6 +29,13 @@ func APIKeyMiddleware(validator KeyValidator) func(http.Handler) http.Handler {
 
 			info, err := validator.ValidateKey(r.Context(), key)
 			if err != nil {
+				if !errors.Is(err, ErrInvalidKey) {
+					slog.Error("api key lookup failed", "error", err)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "internal error"})
+					return
+				}
 				writeOAuthError(w, "invalid_token", "invalid or revoked API key")
 				return
 			}

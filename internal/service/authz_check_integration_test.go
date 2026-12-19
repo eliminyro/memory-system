@@ -209,10 +209,11 @@ func TestAuthzCrossTenantDenied(t *testing.T) {
 	f := newAuthzFixture(t)
 	ctx := ctxFor(f.tenantA, f.subjA)
 
-	// get_related on tenant B's doc: the Check on document:docB#editor denies
-	// even though the target id is caller-supplied (finding #9, IDOR).
+	// get_related on tenant B's doc: the viewer Check on document:docB denies
+	// even though the target id is caller-supplied (finding #9, IDOR); the caller
+	// cannot read it, so the answer is not found.
 	_, err := f.svc.GetRelated(ctx, f.docB, 5, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "cross-tenant get_related must be denied")
+	require.ErrorIs(t, err, apperr.ErrNotFound, "cross-tenant get_related must be denied")
 
 	// mark_verified / update_section on B's section: tenant scoping denies (the
 	// section is not in readTenants(A)).
@@ -261,8 +262,8 @@ func TestAuthzCommonPool(t *testing.T) {
 	// Non-admin writes to the common pool are denied.
 	body := "x"
 	_, err = f.svc.UpdateSection(user, f.secC, &body, nil, false, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "non-admin common-pool update_section")
-	require.ErrorIs(t, f.svc.MarkVerified(user, f.secC, nil), apperr.ErrInvalidInput, "non-admin common-pool mark_verified")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "non-admin common-pool update_section")
+	require.ErrorIs(t, f.svc.MarkVerified(user, f.secC, nil), apperr.ErrForbidden, "non-admin common-pool mark_verified")
 
 	// Admin writes to the common pool succeed.
 	_, err = f.svc.UpdateSection(admin, f.secC, &body, nil, false, nil)
@@ -296,7 +297,7 @@ func TestAuthzCleanupResolveScoping(t *testing.T) {
 
 	// Common-pool entry: visible (readTenants includes bootstrap) but the editor
 	// Check denies a non-admin.
-	require.ErrorIs(t, f.svc.MarkCleanupDone(userA, entryC.ID, "ignored", "", nil, nil), apperr.ErrInvalidInput,
+	require.ErrorIs(t, f.svc.MarkCleanupDone(userA, entryC.ID, "ignored", "", nil, nil), apperr.ErrForbidden,
 		"non-admin common-pool cleanup resolve denied")
 
 	// Admin can resolve the common-pool entry.
@@ -312,12 +313,12 @@ func TestAuthzSubjectlessDenied(t *testing.T) {
 	ctx := auth.WithTenantID(context.Background(), f.tenantA)
 
 	_, err := f.svc.ListTenants(ctx)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "subjectless admin op denied")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "subjectless admin op denied")
 
-	require.ErrorIs(t, f.svc.MarkVerified(ctx, f.secA, nil), apperr.ErrInvalidInput, "subjectless mark_verified denied")
+	require.ErrorIs(t, f.svc.MarkVerified(ctx, f.secA, nil), apperr.ErrForbidden, "subjectless mark_verified denied")
 
 	_, err = f.svc.GetRelated(ctx, f.docA, 5, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "subjectless get_related denied")
+	require.ErrorIs(t, err, apperr.ErrNotFound, "subjectless get_related denied")
 
 	_, err = f.svc.GetDocument(ctx, "learnings", nil, "whatever", false, "", &f.tenantB)
 	require.ErrorIs(t, err, apperr.ErrNotFound, "subjectless read filter to another tenant yields not-found")
@@ -333,7 +334,7 @@ func TestAuthzEscalationRegression(t *testing.T) {
 
 	// Baseline: tenant T's subject is not an admin.
 	_, err := f.svc.ListTenants(victim)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "tenant T subject must NOT be admin before")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "tenant T subject must NOT be admin before")
 
 	before := globalTupleSet(t, f.db)
 
@@ -355,8 +356,8 @@ func TestAuthzEscalationRegression(t *testing.T) {
 
 	// The bug we are killing: the mutated email must NOT confer admin.
 	_, err = f.svc.ListTenants(victim)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "escalation via tenant.Email must be dead")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "escalation via tenant.Email must be dead")
 
 	_, err = f.svc.CreateTenant(victim, "x-"+uuid.NewString(), "")
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "escalation via tenant.Email must be dead (create_tenant)")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "escalation via tenant.Email must be dead (create_tenant)")
 }

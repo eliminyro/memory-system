@@ -60,7 +60,7 @@ func TestACLTenantGrantLifecycle(t *testing.T) {
 	// Manager attempting to appoint another manager is denied (the ceiling) —
 	// no tuple results.
 	err = svc.GrantTenantAccess(managerCtx, tenant.ID, targetEmail, authz.RelManager)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 	requireNoTuple(t, store, authzseed.TenantManager(tenant.ID, targetTU.ID.String()))
 
 	// System admin CAN appoint a manager.
@@ -130,7 +130,7 @@ func TestACLDocumentGrantLifecycle(t *testing.T) {
 	require.NoError(t, store.Write(context.Background(), authzseed.TenantMember(tenant.ID, memberSubj)))
 	memberCtx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: memberSubj})
 	err = svc.GrantDocumentAccess(memberCtx, docID, targetEmail, authz.RelEditor)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 	requireNoTuple(t, store, authzseed.DocumentEditor(docID, targetTU.ID.String()))
 }
 

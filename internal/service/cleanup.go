@@ -51,7 +51,7 @@ func (s *MemoryService) MarkCleanupDone(ctx context.Context, queueID uuid.UUID, 
 		return err
 	}
 	if !s.authorize(ctx, authz.TypeDocument, entry.DocAID.String(), authz.RelEditor) {
-		return fmt.Errorf("%w: not authorized to resolve cleanup entry %s", apperr.ErrInvalidInput, queueID)
+		return fmt.Errorf("%w: not authorized to resolve cleanup entry %s", apperr.ErrForbidden, queueID)
 	}
 	return s.cleanup.Resolve(ctx, tid, queueID, resolution, note, mergedInto)
 }
@@ -85,7 +85,7 @@ func (s *MemoryService) MergeDocuments(
 		return nil, err
 	}
 	if !s.CanManageTenant(ctx, tid) {
-		return nil, fmt.Errorf("%w: manager access required on tenant %s", apperr.ErrInvalidInput, tid)
+		return nil, s.denyTenant(ctx, tid, fmt.Sprintf("manager access required on tenant %s", tid))
 	}
 
 	// Dedup while preserving order.
@@ -112,7 +112,7 @@ func (s *MemoryService) MergeDocuments(
 				return fmt.Errorf("%w: cannot merge across tenants", apperr.ErrInvalidInput)
 			}
 			if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeDocument, id.String(), authz.RelEditor) {
-				return fmt.Errorf("%w: editor access required on document %s", apperr.ErrInvalidInput, id)
+				return s.denyDocument(ctx, id, fmt.Sprintf("editor access required on document %s", id))
 			}
 		}
 

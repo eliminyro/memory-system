@@ -178,7 +178,7 @@ func TestEdgeAuthz_Supersede(t *testing.T) {
 
 	// editor-on-source, viewer-on-target: supersede refused, nothing written.
 	_, err := f.svc.CreateEdge(limCtx, src, tgtView, models.EdgeSupersedes, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "viewer-only target cannot be superseded")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "viewer-only target cannot be superseded")
 	archived, _ := edgeArchived(t, f, tgtView)
 	require.False(t, archived, "denied supersede archives nothing")
 	list, err := f.svc.ListDocumentEdges(owner, src, nil)
@@ -187,7 +187,7 @@ func TestEdgeAuthz_Supersede(t *testing.T) {
 
 	// editor on both is still not a manager: supersede refused, target intact.
 	_, err = f.svc.CreateEdge(limCtx, src, tgtEdit, models.EdgeSupersedes, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "supersede needs the manager role")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "supersede needs the manager role")
 	archived, _ = edgeArchived(t, f, tgtEdit)
 	require.False(t, archived)
 
@@ -215,12 +215,11 @@ func TestEdgeList_NonReaderRefused(t *testing.T) {
 	_, err := f.svc.CreateEdge(owner, src, tgt, models.EdgeRelatesTo, nil)
 	require.NoError(t, err)
 
-	// subjB (tenant B) cannot read tenant A's document. The refusal mirrors the
-	// sibling related-view read (GetRelated): a clean ErrInvalidInput, never a
-	// leaky not-found-vs-forbidden distinction.
+	// subjB (tenant B) cannot read tenant A's document: the answer is the same
+	// not found as for a missing document, with no existence leak.
 	other := ctxFor(f.tenantB, f.subjB)
 	list, err := f.svc.ListDocumentEdges(other, src, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "non-reader refused with the sibling read's error")
+	require.ErrorIs(t, err, apperr.ErrNotFound, "non-reader gets not found")
 	require.Empty(t, list, "no edge data is revealed")
 }
 

@@ -27,7 +27,7 @@ func TestMergeDocuments_RequiresEditorOnBothDocs(t *testing.T) {
 
 	outsider := ctxFor(tid, "outsider-"+uuid.NewString())
 	_, err := f.svc.MergeDocuments(outsider, winner, loser, []uuid.UUID{winSec}, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 
 	var n int64
 	require.NoError(t, f.db.Model(&models.Document{}).Where("id IN ?", []uuid.UUID{winner, loser}).Count(&n).Error)
@@ -81,7 +81,7 @@ func TestMergeDocuments_RequiresManager(t *testing.T) {
 	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantMember(tid, member)))
 
 	_, err := f.svc.MergeDocuments(ctxFor(tid, member), winner, loser, []uuid.UUID{winSec}, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 
 	var n int64
 	require.NoError(t, f.db.Model(&models.Document{}).Where("id IN ?", []uuid.UUID{winner, loser}).Count(&n).Error)
@@ -98,7 +98,7 @@ func TestDeleteDocument_OwnTenantRequiresManager(t *testing.T) {
 	memberCtx := ctxFor(tid, member)
 
 	err := f.svc.DeleteDocumentByID(memberCtx, docID, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 	var n int64
 	require.NoError(t, f.db.Model(&models.Document{}).Where("id = ?", docID).Count(&n).Error)
 	require.EqualValues(t, 1, n)
@@ -119,7 +119,7 @@ func TestCreateEdgeSupersedes_RequiresManagerAndRecordsHistory(t *testing.T) {
 	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantMember(tid, member)))
 
 	_, err := f.svc.CreateEdge(ctxFor(tid, member), src, target, models.EdgeSupersedes, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 	var sections int64
 	require.NoError(t, f.db.Model(&models.Section{}).Where("document_id = ?", target).Count(&sections).Error)
 	require.EqualValues(t, 1, sections, "a refused supersede keeps the target's sections")
@@ -129,7 +129,7 @@ func TestCreateEdgeSupersedes_RequiresManagerAndRecordsHistory(t *testing.T) {
 	require.NoError(t, f.store.Write(context.Background(), authzseed.DocumentEditor(src, guest)))
 	require.NoError(t, f.store.Write(context.Background(), authzseed.DocumentEditor(target, guest)))
 	_, err = f.svc.CreateEdge(ctxFor(tid, guest), src, target, models.EdgeSupersedes, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 	require.NoError(t, f.db.Model(&models.Section{}).Where("document_id = ?", target).Count(&sections).Error)
 	require.EqualValues(t, 1, sections)
 
