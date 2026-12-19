@@ -265,6 +265,30 @@ func migrateInTx(tx *gorm.DB, provider, model string, dimensions int, corpusPopu
 		`CREATE INDEX IF NOT EXISTS idx_metric_events_type_created ON metric_events (event_type, created_at)`,
 	}
 
+	// cleanup_queue has no FK to documents (candidate ids may predate the row), so a
+	// trigger removes a deleted document's rows in the same transaction. The one-off
+	// DELETE clears rows orphaned before the trigger existed; idempotent.
+	schemaDDL = append(schemaDDL,
+		`DELETE FROM cleanup_queue q WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = q.doc_a_id)
+			OR NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = q.doc_b_id)`,
+		`CREATE OR REPLACE FUNCTION delete_cleanup_queue_for_document() RETURNS trigger
+			LANGUAGE plpgsql AS $$
+		BEGIN
+			DELETE FROM cleanup_queue WHERE doc_a_id = OLD.id OR doc_b_id = OLD.id;
+			RETURN NULL;
+		END $$`,
+		// Created only when missing: DROP TRIGGER would take an ACCESS EXCLUSIVE
+		// lock on documents on every boot.
+		`DO $$ BEGIN
+			IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'documents_cleanup_queue_delete'
+			               AND tgrelid = 'documents'::regclass) THEN
+				CREATE TRIGGER documents_cleanup_queue_delete
+					AFTER DELETE ON documents
+					FOR EACH ROW EXECUTE FUNCTION delete_cleanup_queue_for_document();
+			END IF;
+		END $$`,
+	)
+
 	// Config-invalidation: one notify function (channel via TG_ARGV) serving every
 	// config table, plus the instance_config trigger. AFTER-trigger pg_notify fires
 	// at commit, so a listener always reads a committed row. Idempotent.
