@@ -1,0 +1,7 @@
+# Release image: GoReleaser builds the binary once and supplies it in the build
+# context under <os>/<arch>/. Local and compose builds use the Dockerfile.
+FROM gcr.io/distroless/static:nonroot
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/memory-mcp /memory-server
+USER nonroot:nonroot
+ENTRYPOINT ["/memory-server"]

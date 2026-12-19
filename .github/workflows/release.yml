@@ -12,8 +12,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Decides the version, pushes the tag and harvests notes. The build jobs below
-  # run in parallel off the tag; the draft release is published only after all pass.
+  # Decides the version, pushes the tag and harvests notes. The release job builds
+  # off the tag; the draft release is published only after it passes.
   prepare:
     name: Prepare
     runs-on: ubuntu-latest
@@ -24,7 +24,6 @@ jobs:
     outputs:
       should_release: ${{ steps.version.outputs.should_release }}
       next: ${{ steps.version.outputs.next }}
-      date: ${{ steps.date.outputs.date }}
       has_notes: ${{ steps.notescheck.outputs.has_notes }}
     steps:
       - name: Check out master
@@ -52,11 +51,6 @@ jobs:
           else
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Build date
-        id: date
-        if: steps.version.outputs.should_release == 'true'
-        run: echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       # Harvest human-readable notes from the PRs merged since the previous tag.
       # Non-fatal: on failure or empty, NOTES.md is absent and GoReleaser's grouped
@@ -104,159 +98,16 @@ jobs:
           git tag "${{ steps.version.outputs.next }}"
           git push origin "${{ steps.version.outputs.next }}"
 
-  image:
-    name: Server image
-    needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out the tagged commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.prepare.outputs.next }}
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # GHCR (canonical) is always pushed; Docker Hub is added as a mirror only
-      # when DOCKERHUB_USERNAME/DOCKERHUB_TOKEN are configured, so a fork without
-      # them still releases to GHCR.
-      - name: Compose image tags
-        id: img
-        env:
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.next }}
-          SHA: ${{ github.sha }}
-        run: |
-          ghcr="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          dh=""
-          [ -n "$DOCKERHUB_TOKEN" ] && dh="docker.io/eliminyro/memory-system"
-          echo "dockerhub=${dh:+yes}" >> "$GITHUB_OUTPUT"
-          {
-            echo "tags<<EOF"
-            for repo in "$ghcr" $dh; do
-              echo "$repo:$VERSION"
-              echo "$repo:latest"
-              echo "$repo:$SHA"
-            done
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Log in to Docker Hub
-        if: steps.img.outputs.dockerhub == 'yes'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up Buildx
-        id: buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Build and push multi-arch image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            BUILD_COMMIT=${{ github.sha }}
-            BUILD_VERSION=${{ needs.prepare.outputs.next }}
-            BUILD_DATE=${{ needs.prepare.outputs.date }}
-          tags: ${{ steps.img.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          sbom: true
-          provenance: mode=max
-
-  bench:
-    name: Bench image
-    needs: prepare
-    if: needs.prepare.outputs.should_release == 'true' && github.repository == 'eliminyro/memory-system'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out the tagged commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.prepare.outputs.next }}
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # GHCR (canonical) is always pushed; Docker Hub is added as a mirror only
-      # when DOCKERHUB_USERNAME/DOCKERHUB_TOKEN are configured, so a fork without
-      # them still releases to GHCR.
-      - name: Compose image tags
-        id: img
-        env:
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.next }}
-        run: |
-          ghcr="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          dh=""
-          [ -n "$DOCKERHUB_TOKEN" ] && dh="docker.io/eliminyro/memory-system"
-          echo "dockerhub=${dh:+yes}" >> "$GITHUB_OUTPUT"
-          {
-            echo "tags<<EOF"
-            for repo in "$ghcr" $dh; do
-              echo "$repo:longmemeval-bench"
-              echo "$repo:$VERSION-bench"
-            done
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Log in to Docker Hub
-        if: steps.img.outputs.dockerhub == 'yes'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up Buildx
-        id: buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      # Bench image (Dockerfile.bench): the release server binary PLUS the
-      # /longmemeval retrieval-benchmark harness, for on-demand in-cluster runs.
-      # amd64-only (it only ever runs on the cluster); same code as this release.
-      - name: Build and push bench image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: Dockerfile.bench
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            BUILD_COMMIT=${{ github.sha }}
-            BUILD_VERSION=${{ needs.prepare.outputs.next }}
-            BUILD_DATE=${{ needs.prepare.outputs.date }}
-          tags: ${{ steps.img.outputs.tags }}
-          cache-from: type=gha,scope=bench
-          cache-to: type=gha,mode=max,scope=bench
-          sbom: true
-          provenance: mode=max
-
-  binaries:
-    name: Binaries
+  release:
+    name: Release
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
+    env:
+      DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - name: Check out the tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -280,6 +131,25 @@ jobs:
           key: release-gocache-${{ github.sha }}
           restore-keys: release-gocache-
 
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Docker Hub is a mirror, pushed only when credentials are configured, so a
+      # fork without them still releases to GHCR.
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Download release notes
         if: needs.prepare.outputs.has_notes == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -294,7 +164,7 @@ jobs:
       # GoReleaser creates a DRAFT (release.draft: true); the publish job releases it.
       # --release-notes is passed only when NOTES.md was harvested; otherwise
       # GoReleaser's own grouped changelog is used.
-      - name: Run goreleaser (binaries + draft GitHub Release)
+      - name: Run goreleaser (binaries, images, draft GitHub Release)
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           version: "~> v2"
@@ -302,15 +172,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Runs only when every build job succeeded (bench is skipped on forks); on any
-  # failure the draft stays unpublished.
+  # Runs only when the release job succeeded; on any failure the draft stays
+  # unpublished.
   publish:
     name: Publish
-    needs: [prepare, image, bench, binaries]
+    needs: [prepare, release]
     if: >-
       !cancelled() && needs.prepare.outputs.should_release == 'true' &&
-      needs.image.result == 'success' && needs.binaries.result == 'success' &&
-      (needs.bench.result == 'success' || needs.bench.result == 'skipped')
+      needs.release.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
