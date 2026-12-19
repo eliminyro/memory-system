@@ -530,3 +530,92 @@ func TestMemoryUserResolver_BothAnchorsMissProvisions(t *testing.T) {
 		t.Fatalf("got %q, want user-prov (per-user id, not tenant_id)", id)
 	}
 }
+
+// raceStamp makes a rival login anchor the row right before the resolver's own
+// adoption UPDATE runs, as two concurrent first logins would interleave.
+func raceStamp(t *testing.T, db *gorm.DB, id, issuer, subject string) {
+	t.Helper()
+	done := false
+	err := db.Callback().Update().Before("gorm:update").Register("test:rival-login", func(tx *gorm.DB) {
+		if done || tx.Statement.Table != "tenant_users" {
+			return
+		}
+		done = true
+		if _, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context,
+			"UPDATE tenant_users SET issuer = ?, subject = ? WHERE id = ?", issuer, subject, id); err != nil {
+			t.Errorf("rival stamp: %v", err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two first logins on one subjectless email with different identities: the
+// second UPDATE matches 0 rows and must be rejected, not handed the account.
+func TestMemoryUserResolver_LosingAdoptionRaceIsRejected(t *testing.T) {
+	db := openTestDB(t)
+	seedTenantUser(t, db, "user-uuid-1", "ada@example.com", "tenant-uuid-1", "member")
+	raceStamp(t, db, "user-uuid-1", "https://accounts.example.com", "sub-winner")
+
+	r := &MemoryUserResolver{DB: db}
+	_, err := r.Resolve(context.Background(), idp.Claims{
+		Issuer: "https://accounts.example.com", Subject: "sub-loser",
+		Email: "ada@example.com", EmailVerified: true,
+	})
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("err = %v, want ErrUnauthorized", err)
+	}
+	_, subject, _ := rowIdentity(t, db, "user-uuid-1")
+	if subject == nil || *subject != "sub-winner" {
+		t.Fatalf("stored subject = %v, want sub-winner", subject)
+	}
+}
+
+// The same identity racing itself (two tabs) loses the UPDATE but still owns the row.
+func TestMemoryUserResolver_SameIdentityRaceStillResolves(t *testing.T) {
+	db := openTestDB(t)
+	seedTenantUser(t, db, "user-uuid-1", "ada@example.com", "tenant-uuid-1", "member")
+	raceStamp(t, db, "user-uuid-1", "https://accounts.example.com", "sub-1")
+
+	r := &MemoryUserResolver{DB: db}
+	id, err := r.Resolve(context.Background(), idp.Claims{
+		Issuer: "https://accounts.example.com", Subject: "sub-1",
+		Email: "ada@example.com", EmailVerified: true,
+	})
+	if err != nil || id != "user-uuid-1" {
+		t.Fatalf("id=%q err=%v, want user-uuid-1 nil", id, err)
+	}
+}
+
+// The identity gets anchored to a different row between lookups, so the
+// adoption UPDATE hits the unique (issuer, subject) index. The login must be
+// rejected, not handed the email-matched row.
+func TestMemoryUserResolver_UniqueConflictOnAdoptionIsRejected(t *testing.T) {
+	db := openTestDB(t)
+	seedTenantUser(t, db, "user-uuid-1", "ada@example.com", "tenant-uuid-1", "member")
+	done := false
+	err := db.Callback().Update().Before("gorm:update").Register("test:rival-row", func(tx *gorm.DB) {
+		if done || tx.Statement.Table != "tenant_users" {
+			return
+		}
+		done = true
+		if _, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context,
+			"INSERT INTO tenant_users (id, issuer, subject, email, tenant_id, role) VALUES (?, ?, ?, ?, ?, ?)",
+			"user-uuid-2", "https://accounts.example.com", "sub-1", "other@example.com", "tenant-uuid-2", "member"); err != nil {
+			t.Errorf("rival row: %v", err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &MemoryUserResolver{DB: db}
+	_, err = r.Resolve(context.Background(), idp.Claims{
+		Issuer: "https://accounts.example.com", Subject: "sub-1",
+		Email: "ada@example.com", EmailVerified: true,
+	})
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("err = %v, want ErrUnauthorized", err)
+	}
+}

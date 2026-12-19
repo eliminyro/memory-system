@@ -13,6 +13,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/eliminyro/memory-system/internal/authz"
+	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/repository"
 	"github.com/eliminyro/memory-system/internal/service"
 )
@@ -35,7 +36,7 @@ func clearAdmins(t *testing.T, db *gorm.DB) {
 // newBootstrapHandler builds the real NewHandler wiring (no AuthletWiring —
 // bootstrap and the UI gate need no JWT infra) over a real Postgres-backed
 // MemoryService, starting from an un-bootstrapped state.
-func newBootstrapHandler(t *testing.T, token string) http.Handler {
+func newBootstrapHandler(t *testing.T, token string) (http.Handler, *gorm.DB) {
 	t.Helper()
 	db := openAPIPG(t)
 	clearAdmins(t, db)
@@ -49,7 +50,7 @@ func newBootstrapHandler(t *testing.T, token string) http.Handler {
 		store,
 	)
 	svc.BootstrapToken = token
-	return NewHandler(Deps{DB: db, Memory: svc})
+	return NewHandler(Deps{DB: db, Memory: svc}), db
 }
 
 // jsonReq builds a POST whose body the /bootstrap handler decodes as JSON.
@@ -70,7 +71,7 @@ func jsonReq(method, path, body string) *http.Request {
 // bootstrap attempt is rejected as already-done.
 func TestBootstrapEndpoint_ProvisionsThenRejects(t *testing.T) {
 	token := "s3cr3t-" + uuid.NewString()
-	h := newBootstrapHandler(t, token)
+	h, db := newBootstrapHandler(t, token)
 
 	// Pre-bootstrap: /bootstrap serves the page, /ui 404s.
 	rec := httptest.NewRecorder()
@@ -97,7 +98,8 @@ func TestBootstrapEndpoint_ProvisionsThenRejects(t *testing.T) {
 
 	// The right token provisions and returns the plaintext key exactly once.
 	rec = httptest.NewRecorder()
-	body := `{"token":"` + token + `"}`
+	email := "setup-" + uuid.NewString() + "@example.test"
+	body := `{"token":"` + token + `","admin_email":"` + email + `"}`
 	h.ServeHTTP(rec, jsonReq(http.MethodPost, "/bootstrap", body))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("bootstrap status = %d, want 200 (%s)", rec.Code, rec.Body.String())
@@ -108,6 +110,19 @@ func TestBootstrapEndpoint_ProvisionsThenRejects(t *testing.T) {
 	}
 	if resp.APIKey == "" || resp.TenantID == "" || resp.KeyID == "" {
 		t.Fatalf("incomplete bootstrap response: %+v", resp)
+	}
+
+	// The key belongs to the admin user named at setup.
+	var user models.TenantUser
+	if err := db.Where("email = ?", email).First(&user).Error; err != nil {
+		t.Fatalf("admin user not created: %v", err)
+	}
+	var key models.APIKey
+	if err := db.First(&key, "id = ?", resp.KeyID).Error; err != nil {
+		t.Fatalf("key not found: %v", err)
+	}
+	if key.SubjectID == nil || *key.SubjectID != user.ID.String() {
+		t.Fatalf("key subject = %v, want the admin user %s", key.SubjectID, user.ID)
 	}
 
 	// Post-bootstrap: /bootstrap 404s, /ui serves the no-oauth page (no

@@ -45,7 +45,7 @@ type DeleteTenantInput struct {
 type CreateAPIKeyInput struct {
 	TenantID      string  `json:"tenant_id" jsonschema:"Tenant UUID to create key for"`
 	Label         string  `json:"label" jsonschema:"Key label (required, max 200 chars)"`
-	SubjectID     *string `json:"subject_id,omitempty" jsonschema:"Optional unified authorization subject id to pin the key to; omit for the tenant service principal"`
+	SubjectID     *string `json:"subject_id,omitempty" jsonschema:"Optional user (tenant_users id) to bind the key to; must be a member of the tenant. Omit to use the tenant's single owner; a tenant with zero or several owners needs it. Non-admins always get their own user."`
 	ExpiresInDays *int    `json:"expires_in_days,omitempty" jsonschema:"Optional TTL in days; omit for a key that never expires"`
 }
 

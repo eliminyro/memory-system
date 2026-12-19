@@ -93,10 +93,14 @@ func TestLifecycleSeeding(t *testing.T) {
 	require.NotNil(t, res.Document)
 	requireTuple(t, store, authzseed.DocumentTenantEdge(res.Document.ID, tenant.ID))
 
-	// CreateAPIKey with an explicit subject -> that subject's membership.
+	// CreateAPIKey with an explicit subject (an admin may only name a tenant
+	// member) -> the key is bound to it and its membership holds.
 	sub := "tu-" + uuid.NewString()
-	_, _, err = svc.CreateAPIKey(adminCtx, tenant.ID, "key", &sub, nil)
+	require.NoError(t, store.Write(context.Background(), authzseed.TenantMember(tenant.ID, sub)))
+	_, key, err := svc.CreateAPIKey(adminCtx, tenant.ID, "key", &sub, nil)
 	require.NoError(t, err)
+	require.NotNil(t, key.SubjectID)
+	require.Equal(t, sub, *key.SubjectID)
 	requireTuple(t, store, authzseed.TenantMember(tenant.ID, sub))
 
 	// GrantTenantUser (admin) -> membership + admin.

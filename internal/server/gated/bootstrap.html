@@ -29,6 +29,15 @@
         <!-- OAuth status block: always visible; copy filled by bootstrap.js. -->
         <p id="bootstrap-status" class="meta"></p>
 
+        <!-- The setup key belongs to this user, so the email is required. -->
+        <div id="bootstrap-email-field">
+          <label class="setup-label" for="bootstrap-admin-email">Admin email <span class="meta">(required)</span></label>
+          <input id="bootstrap-admin-email" class="admin-input" type="email" autocomplete="off" required>
+          <p class="meta">The admin user. They own the founding tenant and hold full
+          admin rights, and the admin API key issued here belongs to them. With OAuth
+          configured they sign in to /ui with this email.</p>
+        </div>
+
         <!-- Mode tabs (CSP-safe: buttons wired via addEventListener). -->
         <div id="bootstrap-tabs" role="tablist" aria-label="Bootstrap mode">
           <button id="tab-tokens" class="tab" type="button" role="tab">MCP tokens</button>
@@ -40,31 +49,12 @@
           <p class="meta">Provision an admin API key — a Bearer token for MCP and
           the HTTP API. OAuth is required for the /ui web console and ACL
           management.</p>
-          <label class="setup-label">
-            <input id="bootstrap-enable-oauth" type="checkbox"> Also enable OAuth for /ui
-          </label>
-          <p id="bootstrap-enable-oauth-note" class="meta" hidden>OAuth isn't
-          configured — set it via environment for now (in-app setup is coming).</p>
-          <!-- The single admin-email field is moved here when the toggle is on. -->
-          <div id="tokens-email-slot"></div>
         </div>
 
         <!-- OAuth panel -->
         <div id="panel-oauth" role="tabpanel" aria-labelledby="tab-oauth" hidden>
           <!-- Informational copy shown only when OAuth is not configured. -->
           <p id="bootstrap-oauth-info" class="meta" hidden></p>
-          <!-- Home slot for the single admin-email field (shown when configured). -->
-          <div id="oauth-email-slot">
-            <div id="bootstrap-email-field">
-              <label class="setup-label" for="bootstrap-admin-email">Founding admin email <span class="meta">(optional)</span></label>
-              <input id="bootstrap-admin-email" class="admin-input" type="email" autocomplete="off">
-              <p class="meta">The email that will sign in to /ui as the founding
-              administrator — full control over tenants, users, and ACLs from the
-              web console. Optional: leave it blank to skip /ui login for now and
-              administer with the admin API key; you can grant a /ui admin later
-              with the <code>grant_user</code> MCP admin tool.</p>
-            </div>
-          </div>
         </div>
 
         <button id="bootstrap-submit" class="sec-btn sec-btn-primary" type="submit">Bootstrap</button>

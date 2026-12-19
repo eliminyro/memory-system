@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/eliminyro/authlet/pkg/jwt"
@@ -87,28 +88,38 @@ func TestUserContextBridge_NoClaimsIsNoOp(t *testing.T) {
 	}
 }
 
-// A claims set whose tenant_id is absent/unparseable must be a no-op passthrough
-// (fail secure for legacy pre-fix tokens that lack the tenant_id claim).
-func TestUserContextBridge_MissingTenantIDClaimIsNoOp(t *testing.T) {
-	w := &Wiring{}
-
-	var seenTenant uuid.UUID
-	var seenSubjectOK bool
-	inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		seenTenant = auth.TenantIDFromContext(r.Context())
-		_, seenSubjectOK = auth.SubjectFromContext(r.Context())
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
-	// sub present but NO tenant_id claim (legacy token shape).
-	ctx := context.WithValue(req.Context(), rs.ContextKey{}, jwt.Claims{Subject: "user-id-1"})
-	req = req.WithContext(ctx)
-	w.UserContextBridge()(inner).ServeHTTP(httptest.NewRecorder(), req)
-
-	if seenTenant != uuid.Nil {
-		t.Fatalf("missing tenant_id claim must not populate tenant id; got %s", seenTenant)
+// Validated claims whose tenant_id is absent, malformed or the nil UUID are
+// refused with 401 and never reach the handler.
+func TestUserContextBridge_UnusableTenantIDClaimIsRefused(t *testing.T) {
+	cases := map[string]map[string]any{
+		"missing":    nil,
+		"malformed":  {"tenant_id": "not-a-uuid"},
+		"nil uuid":   {"tenant_id": uuid.Nil.String()},
+		"wrong type": {"tenant_id": 42},
 	}
-	if seenSubjectOK {
-		t.Fatal("missing tenant_id claim must not populate a subject (fail secure)")
+	for name, extra := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := &Wiring{prmURL: "https://mcp.example/.well-known/oauth-protected-resource"}
+			called := false
+			inner := http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { called = true })
+
+			req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+			ctx := context.WithValue(req.Context(), rs.ContextKey{}, jwt.Claims{Subject: "user-id-1", Extra: extra})
+			rec := httptest.NewRecorder()
+			w.UserContextBridge()(inner).ServeHTTP(rec, req.WithContext(ctx))
+
+			if called {
+				t.Fatal("handler must not run for a token without a usable tenant")
+			}
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != w.challenge() || !strings.Contains(got, "resource_metadata=") {
+				t.Fatalf("WWW-Authenticate = %q, want the RS challenge with resource_metadata", got)
+			}
+			if !strings.Contains(rec.Body.String(), `"invalid_token"`) {
+				t.Fatalf("body = %s, want invalid_token", rec.Body.String())
+			}
+		})
 	}
 }

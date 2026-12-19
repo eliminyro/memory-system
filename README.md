@@ -361,13 +361,13 @@ A fresh instance can bootstrap itself instead of requiring direct database acces
 first boot, while no admin exists yet, the server generates a one-time bootstrap token
 and logs it at `WARN` (read it with `docker logs`; it is regenerated every boot until an
 admin exists and is never persisted or logged again afterward). `GET /bootstrap` serves
-a dedicated setup page: paste the logged token and pick a mode. The page always shows
-OAuth status and offers two modes — **MCP tokens** (provision the admin Bearer key) and
-**OAuth** (additionally seed a founding admin email). `POST /bootstrap` provisions the
-first tenant and admin, returning the plaintext admin key exactly once (always, in
-either mode); the whole `/bootstrap` surface **404s** once an admin exists. When OAuth
-is configured, the optional founding admin email is granted `system:memory#admin` (the
-same authority as the founding key), so the operator signs in at `/ui` via OAuth with
+a dedicated setup page: paste the logged token and enter the **admin email** (required).
+The page always shows OAuth status and offers two views — **MCP tokens** and **OAuth**.
+`POST /bootstrap` creates the admin user for that email (owner of the first tenant and
+and a system admin, `system:memory#admin`), and returns the plaintext admin key exactly once; the key
+belongs to that user. A request without an email is refused (HTTP 400) and creates
+nothing. The whole `/bootstrap` surface **404s** once an admin exists. With OAuth
+configured, the admin signs in at `/ui` with that email and has
 full admin rights. With OAuth enabled the server also **auto-registers the `/ui` OAuth
 client on boot** (from `MEMORY_UI_CLIENT_ID`, defaulting to `memory-ui`, and
 `PUBLIC_BASE_URL`), so browser login works with no manual database access. (Configuring

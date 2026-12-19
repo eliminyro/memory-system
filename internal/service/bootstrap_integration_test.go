@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"log/slog"
 	"sync"
 	"testing"
@@ -55,6 +56,7 @@ func TestBootstrapEmptyInstanceValidToken(t *testing.T) {
 	spec := service.BootstrapSpec{
 		TenantName:  "admin-" + uuid.NewString(),
 		TenantEmail: uuid.NewString() + "@example.test",
+		AdminEmail:  uuid.NewString() + "@example.test",
 		KeyLabel:    "admin",
 	}
 	plaintext, key, err := svc.Bootstrap(context.Background(), "s3cr3t", spec)
@@ -66,7 +68,7 @@ func TestBootstrapEmptyInstanceValidToken(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, has)
 
-	// The admin tuple is granted to the new key's subject (its tenant svc principal).
+	// The admin tuple is granted to the admin user the key belongs to.
 	requireTuple(t, store, authzseed.SystemAdmin(authzseed.APIKeySubjectID(*key)))
 }
 
@@ -80,14 +82,14 @@ func TestBootstrapAlreadyAdminRejects(t *testing.T) {
 	svc.BootstrapToken = "s3cr3t"
 
 	_, _, err := svc.Bootstrap(context.Background(), "s3cr3t", service.BootstrapSpec{
-		TenantName: "admin-" + uuid.NewString(),
+		TenantName: "admin-" + uuid.NewString(), AdminEmail: uuid.NewString() + "@example.test",
 	})
 	require.NoError(t, err)
 
 	before := len(systemAdminTuples(t, store))
 
 	plaintext, key, err := svc.Bootstrap(context.Background(), "s3cr3t", service.BootstrapSpec{
-		TenantName: "admin-" + uuid.NewString(),
+		TenantName: "admin-" + uuid.NewString(), AdminEmail: uuid.NewString() + "@example.test",
 	})
 	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
 	require.Empty(t, plaintext)
@@ -112,7 +114,7 @@ func TestBootstrapRace(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			_, _, errs[i] = svc.Bootstrap(context.Background(), "s3cr3t", service.BootstrapSpec{
-				TenantName: "admin-" + uuid.NewString(),
+				TenantName: "admin-" + uuid.NewString(), AdminEmail: uuid.NewString() + "@example.test",
 			})
 		}(i)
 	}
@@ -149,7 +151,7 @@ func TestBootstrapNoLog(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(old) })
 
 	plaintext, _, err := svc.Bootstrap(context.Background(), "s3cr3t", service.BootstrapSpec{
-		TenantName: "admin-" + uuid.NewString(),
+		TenantName: "admin-" + uuid.NewString(), AdminEmail: uuid.NewString() + "@example.test",
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, plaintext)
@@ -191,7 +193,7 @@ func TestBootstrapAdminEmailSeedsWhenOAuthConfigured(t *testing.T) {
 // AdminEmail supplied, Bootstrap grants that email system:memory#admin on the SAME
 // subject id the OAuth UserContextBridge resolves it to (tenant_users.id) — so the
 // founding operator reaches the admin console after logging in via /ui (design D1).
-// Two system#admin tuples then exist: the founding key's and the founding email's.
+// The setup key belongs to that same user, so exactly one system#admin tuple exists.
 func TestBootstrapAdminEmailBecomesSystemAdmin(t *testing.T) {
 	db := openServicePG(t)
 	clearAdmins(t, db)
@@ -220,14 +222,15 @@ func TestBootstrapAdminEmailBecomesSystemAdmin(t *testing.T) {
 	subjCtx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: subject})
 	require.True(t, svc.IsAdmin(subjCtx), "founding email subject must be recognized as system admin")
 
-	// Exactly two system#admin tuples: the founding key's and the founding email's.
-	require.Len(t, systemAdminTuples(t, store), 2)
+	// Exactly one system#admin tuple: the admin user, who also owns the setup key.
+	require.Len(t, systemAdminTuples(t, store), 1)
+	require.NotNil(t, key.SubjectID)
+	require.Equal(t, subject, *key.SubjectID)
 }
 
-// TestBootstrapAdminEmailIgnoredWhenOAuthOff: an AdminEmail is ignored when OAuth
-// is not configured (design D4) — only the tenant + admin key are provisioned,
-// no tenant_users mapping is created.
-func TestBootstrapAdminEmailIgnoredWhenOAuthOff(t *testing.T) {
+// TestBootstrapAdminUserWithoutOAuth: the admin user and their key are created
+// the same way when OAuth is not configured (they just cannot log in via /ui).
+func TestBootstrapAdminUserWithoutOAuth(t *testing.T) {
 	db := openServicePG(t)
 	clearAdmins(t, db)
 	store := authz.NewPostgresStore(db)
@@ -240,13 +243,145 @@ func TestBootstrapAdminEmailIgnoredWhenOAuthOff(t *testing.T) {
 		AdminEmail: uuid.NewString() + "@example.test",
 	})
 	require.NoError(t, err)
-	require.NotNil(t, key)
 
 	users, err := svc.ListTenantUsers(adminCtx, key.TenantID)
 	require.NoError(t, err)
-	require.Empty(t, users, "admin email must be ignored when OAuth is not configured")
+	require.Len(t, users, 1)
+	require.Equal(t, users[0].ID.String(), *key.SubjectID)
+	require.Len(t, systemAdminTuples(t, store), 1)
+}
 
-	// No system#admin beyond the founding key: OAuth off means no email subject is
-	// granted (design D1 negative case).
-	require.Len(t, systemAdminTuples(t, store), 1, "OAuth off: only the founding key holds system#admin")
+// The setup key belongs to the admin user named at setup: that user owns the
+// tenant and holds system admin in their own right, and rotating the key keeps
+// the subject.
+func TestBootstrapKeyBelongsToAdminUser(t *testing.T) {
+	db := openServicePG(t)
+	clearAdmins(t, db)
+	store := authz.NewPostgresStore(db)
+	svc := newAdminTestSvc(db, store)
+	svc.BootstrapToken = "s3cr3t"
+	svc.OAuthConfigured = true
+	adminCtx := auth.WithLocalAdmin(context.Background())
+
+	email := "setup-" + uuid.NewString() + "@example.com"
+	_, key, err := svc.Bootstrap(context.Background(), "s3cr3t", service.BootstrapSpec{
+		TenantName: "admin-" + uuid.NewString(), AdminEmail: email,
+	})
+	require.NoError(t, err)
+	var user models.TenantUser
+	require.NoError(t, db.Where("email = ?", email).First(&user).Error)
+	require.Equal(t, key.TenantID, user.TenantID)
+	require.Equal(t, models.TenantUserRoleOwner, user.Role)
+	require.NotNil(t, key.SubjectID)
+	require.Equal(t, user.ID.String(), *key.SubjectID, "the setup key is the admin user's key")
+	require.True(t, svc.IsAdmin(ctxFor(key.TenantID, user.ID.String())))
+	requireTuple(t, store, authzseed.TenantOwner(key.TenantID, user.ID.String()))
+
+	_, rotated, err := svc.RotateAPIKey(adminCtx, key.ID, 0)
+	require.NoError(t, err)
+	require.NotNil(t, rotated.SubjectID)
+	require.Equal(t, user.ID.String(), *rotated.SubjectID)
+}
+
+// Setup without an admin email is refused and creates nothing.
+func TestBootstrapRefusesWithoutAdminEmail(t *testing.T) {
+	db := openServicePG(t)
+	clearAdmins(t, db)
+	store := authz.NewPostgresStore(db)
+	svc := newAdminTestSvc(db, store)
+	svc.BootstrapToken = "s3cr3t"
+
+	name := "admin-" + uuid.NewString()
+	_, key, err := svc.Bootstrap(context.Background(), "s3cr3t", service.BootstrapSpec{TenantName: name})
+	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.Nil(t, key)
+
+	var tenants int64
+	require.NoError(t, db.Model(&models.Tenant{}).Where("name = ?", name).Count(&tenants).Error)
+	require.Zero(t, tenants, "no tenant may be created")
+	require.Empty(t, systemAdminTuples(t, store), "no admin may be created")
+}
+
+// Reset removes the setup key and every system admin tuple, but not the admin
+// user's own other keys nor another admin's keys.
+func TestResetBootstrapDeletesOnlySetupKey(t *testing.T) {
+	db := openServicePG(t)
+	clearAdmins(t, db)
+	store := authz.NewPostgresStore(db)
+	svc := newAdminTestSvc(db, store)
+	adminCtx := auth.WithLocalAdmin(context.Background())
+
+	_, setupKey, err := svc.Bootstrap(adminCtx, "", service.BootstrapSpec{
+		TenantName: "admin-" + uuid.NewString(), AdminEmail: uuid.NewString() + "@example.test",
+	})
+	require.NoError(t, err)
+	// The setup admin's own later key (bound to the same user).
+	_, ownKey, err := svc.CreateAPIKey(adminCtx, setupKey.TenantID, "own", nil, nil)
+	require.NoError(t, err)
+	other, err := svc.CreateTenant(adminCtx, "other-"+uuid.NewString(), uuid.NewString()+"@example.test", models.TenantTypePersonal)
+	require.NoError(t, err)
+	var otherUser models.TenantUser
+	require.NoError(t, db.Where("tenant_id = ?", other.ID).First(&otherUser).Error)
+	require.NoError(t, store.Write(context.Background(), authzseed.SystemAdmin(otherUser.ID.String())))
+	_, otherKey, err := svc.CreateAPIKey(adminCtx, other.ID, "k", nil, nil)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.ResetBootstrap(adminCtx))
+
+	exists := func(id uuid.UUID) int64 {
+		var n int64
+		require.NoError(t, db.Model(&models.APIKey{}).Where("id = ?", id).Count(&n).Error)
+		return n
+	}
+	require.Zero(t, exists(setupKey.ID), "the setup key is deleted")
+	require.EqualValues(t, 1, exists(ownKey.ID), "the admin user's own key survives")
+	require.EqualValues(t, 1, exists(otherKey.ID), "another admin's key survives")
+	require.Empty(t, systemAdminTuples(t, store))
+}
+
+// Setup, reset, then setup again with the same admin email reuses the admin user
+// and tenant; the new key is that user's and the user is admin again.
+func TestBootstrapAfterResetWithSameEmail(t *testing.T) {
+	db := openServicePG(t)
+	clearAdmins(t, db)
+	store := authz.NewPostgresStore(db)
+	svc := newAdminTestSvc(db, store)
+	adminCtx := auth.WithLocalAdmin(context.Background())
+	spec := service.BootstrapSpec{TenantName: "admin-" + uuid.NewString(), AdminEmail: "Again-" + uuid.NewString() + "@Example.test"}
+
+	_, first, err := svc.Bootstrap(adminCtx, "", spec)
+	require.NoError(t, err)
+	require.NoError(t, svc.ResetBootstrap(adminCtx))
+
+	_, second, err := svc.Bootstrap(adminCtx, "", spec)
+	require.NoError(t, err)
+	require.Equal(t, first.TenantID, second.TenantID, "the existing tenant is reused")
+	require.NotNil(t, second.SubjectID)
+	require.Equal(t, *first.SubjectID, *second.SubjectID, "the existing admin user is reused")
+	require.True(t, svc.IsAdmin(ctxFor(second.TenantID, *second.SubjectID)))
+	var stored models.APIKey
+	require.NoError(t, db.First(&stored, "id = ?", second.ID).Error)
+	require.True(t, stored.SetupKey, "the new key is the setup key")
+
+	// The reused user's tenant name is fixed: naming another one is refused.
+	require.NoError(t, svc.ResetBootstrap(adminCtx))
+	_, _, err = svc.Bootstrap(adminCtx, "", service.BootstrapSpec{TenantName: "other-" + uuid.NewString(), AdminEmail: spec.AdminEmail})
+	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+}
+
+// A tenant name that is already taken is an input error, not a 500.
+func TestBootstrapTenantNameTakenIsInputError(t *testing.T) {
+	db := openServicePG(t)
+	clearAdmins(t, db)
+	store := authz.NewPostgresStore(db)
+	svc := newAdminTestSvc(db, store)
+	adminCtx := auth.WithLocalAdmin(context.Background())
+
+	name := "taken-" + uuid.NewString()
+	_, err := svc.CreateTenant(adminCtx, name, "", models.TenantTypeShared)
+	require.NoError(t, err)
+
+	_, key, err := svc.Bootstrap(adminCtx, "", service.BootstrapSpec{TenantName: name, AdminEmail: uuid.NewString() + "@example.test"})
+	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.Nil(t, key)
 }

@@ -83,6 +83,7 @@ func TestEdgeCreate_DuplicateIdempotent(t *testing.T) {
 // target with reason=superseded and stores the edge together.
 func TestEdgeSupersede_ArchivesTargetAtomically(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	src, _ := f.storeDoc(t, ctx, nil)
 	tgt, _ := f.storeDoc(t, ctx, nil)
@@ -105,6 +106,7 @@ func TestEdgeSupersede_ArchivesTargetAtomically(t *testing.T) {
 // archived target is stored with no error and leaves its state unchanged.
 func TestEdgeSupersede_AlreadyArchivedTarget(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	src1, _ := f.storeDoc(t, ctx, nil)
 	src2, _ := f.storeDoc(t, ctx, nil)
@@ -127,6 +129,7 @@ func TestEdgeSupersede_AlreadyArchivedTarget(t *testing.T) {
 // handle would leave the edge committed and turn this test red).
 func TestEdgeSupersede_RollbackOnFailure(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	src, _ := f.storeDoc(t, ctx, nil)
 	tgt, _ := f.storeDoc(t, ctx, nil)
@@ -154,8 +157,8 @@ func TestEdgeSupersede_RollbackOnFailure(t *testing.T) {
 	require.False(t, archived, "target left un-archived")
 }
 
-// TestEdgeAuthz_Supersede: editor on source alone cannot supersede; editor on
-// both can; viewer on the target suffices for a non-archiving relates_to.
+// TestEdgeAuthz_Supersede: editor on source alone, or on both docs without the
+// manager role, cannot supersede; a manager can; viewer on the target suffices for a non-archiving relates_to.
 func TestEdgeAuthz_Supersede(t *testing.T) {
 	f := newAuthzFixture(t)
 	owner := ctxFor(f.tenantA, f.subjA)
@@ -182,8 +185,15 @@ func TestEdgeAuthz_Supersede(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, list, "denied supersede writes no edge")
 
-	// editor on both: supersede succeeds.
-	res, err := f.svc.CreateEdge(limCtx, src, tgtEdit, models.EdgeSupersedes, nil)
+	// editor on both is still not a manager: supersede refused, target intact.
+	_, err = f.svc.CreateEdge(limCtx, src, tgtEdit, models.EdgeSupersedes, nil)
+	require.ErrorIs(t, err, apperr.ErrInvalidInput, "supersede needs the manager role")
+	archived, _ = edgeArchived(t, f, tgtEdit)
+	require.False(t, archived)
+
+	// A tenant manager with editor access supersedes.
+	require.NoError(t, f.store.Write(bg, authzseed.TenantManager(f.tenantA, f.subjA)))
+	res, err := f.svc.CreateEdge(owner, src, tgtEdit, models.EdgeSupersedes, nil)
 	require.NoError(t, err)
 	require.True(t, res.TargetArchived)
 
@@ -218,6 +228,7 @@ func TestEdgeList_NonReaderRefused(t *testing.T) {
 // edges, and an outgoing supersede to an archived target is flagged archived.
 func TestEdgeList_BothDirectionsAndArchived(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	src, _ := f.storeDoc(t, ctx, nil)
 	mid, _ := f.storeDoc(t, ctx, nil)
@@ -249,6 +260,7 @@ func TestEdgeList_BothDirectionsAndArchived(t *testing.T) {
 // NOT un-archive its target; a non-editor cannot delete.
 func TestEdgeDelete(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	src, _ := f.storeDoc(t, ctx, nil)
 	tgt, _ := f.storeDoc(t, ctx, nil)

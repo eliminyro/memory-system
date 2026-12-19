@@ -30,7 +30,7 @@ func TestCreateAPIKeyTenantTypeRule(t *testing.T) {
 	_, _, err = svc.CreateAPIKey(ctx, shared.ID, "k", nil, nil)
 	require.ErrorIs(t, err, apperr.ErrInvalidInput, "API key on a shared tenant must be refused")
 
-	personal, err := svc.CreateTenant(ctx, "personal-"+uuid.NewString(), "", models.TenantTypePersonal)
+	personal, err := svc.CreateTenant(ctx, "personal-"+uuid.NewString(), "o-"+uuid.NewString()+"@example.com", models.TenantTypePersonal)
 	require.NoError(t, err)
 	_, key, err := svc.CreateAPIKey(ctx, personal.ID, "k", nil, nil)
 	require.NoError(t, err, "API key on a personal tenant must be allowed")

@@ -28,7 +28,7 @@ func TestResetBootstrap(t *testing.T) {
 	svc.BootstrapToken = "s3cr3t"
 
 	_, adminKey, err := svc.Bootstrap(context.Background(), "s3cr3t", service.BootstrapSpec{
-		TenantName: "admin-" + uuid.NewString(),
+		TenantName: "admin-" + uuid.NewString(), AdminEmail: uuid.NewString() + "@example.test",
 	})
 	require.NoError(t, err)
 	require.NotNil(t, adminKey)
@@ -43,7 +43,7 @@ func TestResetBootstrap(t *testing.T) {
 	// tenant, a document under it, and a non-admin API key.
 	// Personal so the non-admin CreateAPIKey below is permitted (API keys are
 	// personal-tenant only under the tenant-type rules).
-	tenant, err := svc.CreateTenant(adminCtx, "tenant-"+uuid.NewString(), "", models.TenantTypePersonal)
+	tenant, err := svc.CreateTenant(adminCtx, "tenant-"+uuid.NewString(), "o-"+uuid.NewString()+"@example.com", models.TenantTypePersonal)
 	require.NoError(t, err)
 	docCtx := auth.WithTenantID(adminCtx, tenant.ID)
 	storeRes, err := svc.StoreDocument(docCtx, "learnings", nil, "keep-"+uuid.NewString(), "# Title\n\nbody", true, "test", nil, nil)

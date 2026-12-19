@@ -106,7 +106,9 @@ func (s *MemoryService) PutSection(ctx context.Context, category string, subcate
 	}
 
 	doc.Sections = finalSections
-	s.seedTuple(ctx, authzseed.DocumentTenantEdge(doc.ID, tid))
+	if err := s.seedTuple(ctx, authzseed.DocumentTenantEdge(doc.ID, tid)); err != nil {
+		return nil, err
+	}
 
 	if recordHistory {
 		subj, email := s.actorFields(ctx)

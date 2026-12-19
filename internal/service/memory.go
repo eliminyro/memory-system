@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/mail"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/pgvector/pgvector-go"
@@ -386,47 +388,30 @@ func NewMemoryService(
 	return s
 }
 
-// seedTuple idempotently writes a relation tuple for a lifecycle event. Nil-safe
-// and best-effort: the primary op is source of truth; a write miss is logged.
-func (s *MemoryService) seedTuple(ctx context.Context, t authz.Tuple) {
-	if s.authz == nil {
-		return
-	}
-	if err := s.authz.Write(ctx, t); err != nil {
-		slog.Default().Warn("authz tuple seed failed",
-			"object_type", t.ObjectType,
-			"object_id", t.ObjectID,
-			"relation", t.Relation,
-			"subject_type", t.SubjectType,
-			"subject_id", t.SubjectID,
-			"error", err,
-		)
-	}
-}
-
-// syncServicePrincipalAdmin reconciles a tenant's service-principal
-// system#admin grant with whether the tenant still has any admin tenant_user.
-// The svc principal (svc:<tenant>) is what a subject-less operator API key
-// resolves to; its global-admin tuple is seeded add-only at boot
-// (authzseed.seedAdminServicePrincipals), so runtime admin grants/removals
-// must keep it in sync or the operator key keeps admin after the last admin
-// is gone (H1). Counts against the passed tx so it sees the just-applied
-// change. Idempotent: Write/Delete are no-ops when the tuple already matches.
-func (s *MemoryService) syncServicePrincipalAdmin(ctx context.Context, tx *gorm.DB, tenantID uuid.UUID) error {
+// seedTuple idempotently writes a relation tuple for a lifecycle event. Nil-safe.
+// Outside a transaction a write miss is logged and ignored (the primary op is
+// the source of truth). Inside one a failed statement already aborts the whole
+// transaction, so the error is returned and the caller rolls back.
+func (s *MemoryService) seedTuple(ctx context.Context, t authz.Tuple) error {
 	if s.authz == nil {
 		return nil
 	}
-	var admins int64
-	if err := tx.WithContext(ctx).Model(&models.TenantUser{}).
-		Where("tenant_id = ? AND role = ?", tenantID, models.TenantUserRoleAdmin).
-		Count(&admins).Error; err != nil {
-		return fmt.Errorf("count tenant admins: %w", err)
+	err := s.authz.Write(ctx, t)
+	if err == nil {
+		return nil
 	}
-	svc := authzseed.SystemAdmin(authz.ServicePrincipalID(tenantID.String()))
-	if admins > 0 {
-		return s.authz.Write(ctx, svc)
+	if s.inTx {
+		return fmt.Errorf("seed %s:%s#%s tuple: %w", t.ObjectType, t.ObjectID, t.Relation, err)
 	}
-	return s.authz.Delete(ctx, svc)
+	slog.Default().Warn("authz tuple seed failed",
+		"object_type", t.ObjectType,
+		"object_id", t.ObjectID,
+		"relation", t.Relation,
+		"subject_type", t.SubjectType,
+		"subject_id", t.SubjectID,
+		"error", err,
+	)
+	return nil
 }
 
 // authorize reports whether the request's subject holds relation on objType:objID.
@@ -475,7 +460,9 @@ func (s *MemoryService) resolveTenant(ctx context.Context, overrideID *uuid.UUID
 
 // resolveWriteScope mirrors resolveTenant but admits a tenant_id override for a
 // caller holding floor+ on the target (grant-aware writes), not only admins.
-// Own-tenant/admin paths stay identical; fails closed via authorize.
+// Own-tenant callers pass here; the deletes check the manager floor against the
+// document's owning tenant after the lookup, so an unknown or unreadable id stays
+// "not found". Fails closed via authorize.
 func (s *MemoryService) resolveWriteScope(ctx context.Context, overrideID *uuid.UUID, floor string) (uuid.UUID, error) {
 	tid := auth.TenantIDFromContext(ctx)
 	if tid == uuid.Nil {
@@ -1624,7 +1611,9 @@ func (s *MemoryService) StoreDocumentScoped(
 	doc.Sections = finalSections
 
 	// Lifecycle seeding: the document -> owning-tenant parent edge.
-	s.seedTuple(ctx, authzseed.DocumentTenantEdge(doc.ID, tid))
+	if err := s.seedTuple(ctx, authzseed.DocumentTenantEdge(doc.ID, tid)); err != nil {
+		return nil, err
+	}
 
 	// 11. History and audit. Best-effort.
 	if recordHistory {
@@ -1984,7 +1973,7 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 		}
 		// The fetch spans the common pool too, so a foreign (non-tid) doc still
 		// needs manager+ on its OWNING tenant — never a mere member/editor.
-		if doc.TenantID != tid && !s.CanManageTenant(ctx, doc.TenantID) {
+		if !s.CanManageTenant(ctx, doc.TenantID) {
 			return fmt.Errorf("%w: manager grant required to delete document", apperr.ErrInvalidInput)
 		}
 
@@ -2034,8 +2023,7 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 // same-path home-tenant doc instead. Here the doc is located across the caller's
 // read scope, and a doc outside the caller's home tenant requires document#editor.
 func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, overrideID *uuid.UUID) error {
-	tid, err := s.resolveWriteScope(ctx, overrideID, authz.RelManager)
-	if err != nil {
+	if _, err := s.resolveWriteScope(ctx, overrideID, authz.RelManager); err != nil {
 		return err
 	}
 	scope, err := s.readScope(ctx, overrideID)
@@ -2051,7 +2039,7 @@ func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, ov
 	}
 	// The read scope spans other readable tenants, so a foreign (non-tid) doc
 	// still needs manager+ on its OWNING tenant — never a mere member/editor.
-	if doc.TenantID != tid && !s.CanManageTenant(ctx, doc.TenantID) {
+	if !s.CanManageTenant(ctx, doc.TenantID) {
 		return fmt.Errorf("%w: manager grant required to delete document %s", apperr.ErrInvalidInput, id)
 	}
 
@@ -2112,10 +2100,14 @@ func (s *MemoryService) DeleteSection(ctx context.Context, sectionID uuid.UUID, 
 		return fmt.Errorf("get section: %w", err)
 	}
 
-	// The fetch spans the common pool too, so a foreign (non-tid) section still
-	// needs manager+ on its doc's OWNING tenant — never a mere member/editor.
-	if section.Document != nil && section.Document.TenantID != tid &&
-		!s.CanManageTenant(ctx, section.Document.TenantID) {
+	// Manager+ on the doc's OWNING tenant (home or foreign, the fetch spans the
+	// common pool too) — never a mere member/editor. Checked after the lookup so an
+	// unknown id stays "not found".
+	owner := tid
+	if section.Document != nil {
+		owner = section.Document.TenantID
+	}
+	if !s.CanManageTenant(ctx, owner) {
 		return fmt.Errorf("%w: manager grant required to delete section", apperr.ErrInvalidInput)
 	}
 
@@ -2336,8 +2328,12 @@ func (s *MemoryService) CreateTenant(ctx context.Context, name, ownerEmail strin
 		}
 		// Lifecycle seeding: system parent edge (enables global admins) + the
 		// tenant's own service-principal membership.
-		txSvc.seedTuple(ctx, authzseed.TenantSystemEdge(tenant.ID))
-		txSvc.seedTuple(ctx, authzseed.TenantMember(tenant.ID, authz.ServicePrincipalID(tenant.ID.String())))
+		if err := txSvc.seedTuple(ctx, authzseed.TenantSystemEdge(tenant.ID)); err != nil {
+			return nil, err
+		}
+		if err := txSvc.seedTuple(ctx, authzseed.TenantMember(tenant.ID, authz.ServicePrincipalID(tenant.ID.String()))); err != nil {
+			return nil, err
+		}
 		// A personal tenant always carries its owner mapping (subject adopted on
 		// the owner's first login), so it can never exist identity-less.
 		if t == models.TenantTypePersonal && ownerEmail != "" {
@@ -2396,19 +2392,20 @@ type BootstrapSpec struct {
 	TenantName  string // default "admin"
 	TenantEmail string // optional
 	KeyLabel    string // default "admin"
-	// AdminEmail, when set AND the OAuth login path is configured, is mapped to the
-	// new tenant as admin (design D4) so the operator can log in via /ui without a
-	// race-to-claim. Ignored when empty or when OAuth is not configured.
+	// AdminEmail (required) names the admin user: it becomes the founding tenant's
+	// owner and a system admin, and the setup key belongs to it. With OAuth
+	// configured the operator logs in via /ui as that user (design D4).
 	AdminEmail string
 }
 
-// shouldSeedAdminEmail reports whether Bootstrap should map an operator email to
-// the freshly-provisioned tenant as admin (design D4): only when an email is
-// supplied AND the OAuth login path is configured — an email is useless if
-// operators cannot log in via OAuth. Pure predicate so both branches are
-// unit-testable without a database.
-func shouldSeedAdminEmail(email string, oauthConfigured bool) bool {
-	return email != "" && oauthConfigured
+// normalizeAdminEmail validates the operator email Bootstrap requires: the setup
+// key belongs to a real admin user, so there is no setup without one.
+func normalizeAdminEmail(email string) (string, error) {
+	addr, err := mail.ParseAddress(strings.TrimSpace(email))
+	if err != nil || strings.Count(addr.Address, "@") != 1 || !isASCII(addr.Address) {
+		return "", fmt.Errorf("%w: an admin email is required for setup (the setup key belongs to that user)", apperr.ErrInvalidInput)
+	}
+	return strings.ToLower(addr.Address), nil
 }
 
 // HasAnyAdmin reports whether any subject holds system:memory#admin — the derived
@@ -2471,14 +2468,19 @@ func (s *MemoryService) Bootstrap(ctx context.Context, token string, spec Bootst
 		return "", nil, fmt.Errorf("bootstrap: authz store not configured")
 	}
 
+	adminEmail, err := normalizeAdminEmail(spec.AdminEmail)
+	if err != nil {
+		return "", nil, err
+	}
+
 	// Founding tenant name (design D7): use the supplied name; when empty, derive
 	// a sensible default from the operator email (admin email preferred, else the
 	// tenant email), falling back to "admin" when no email is available.
 	tenantName := spec.TenantName
 	if tenantName == "" {
 		switch {
-		case spec.AdminEmail != "":
-			tenantName = deriveTenantName(spec.AdminEmail, "admin")
+		case adminEmail != "":
+			tenantName = deriveTenantName(adminEmail, "admin")
 		case spec.TenantEmail != "":
 			tenantName = deriveTenantName(spec.TenantEmail, "admin")
 		default:
@@ -2492,7 +2494,7 @@ func (s *MemoryService) Bootstrap(ctx context.Context, token string, spec Bootst
 
 	var plaintext string
 	var key *models.APIKey
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Serialize the check-and-provision (design D2). The transaction-scoped
 		// advisory lock is held until this closure commits/rolls back, so a second
 		// concurrent caller blocks here, then sees the committed admin below and is
@@ -2515,54 +2517,59 @@ func (s *MemoryService) Bootstrap(ctx context.Context, token string, spec Bootst
 		// pass their own requireAdmin check — the pre-auth bootstrap path has no
 		// authenticated subject.
 		adminCtx := auth.WithLocalAdmin(ctx)
-		// The founding tenant is the admin's own personal shelf (design D7); the
-		// common `default` pool stays the shared public-read shelf. Owner mapping
-		// comes from the AdminEmail grant below, so no ownerEmail is passed here.
-		tenant, err := txSvc.CreateTenant(adminCtx, tenantName, "", models.TenantTypePersonal)
-		if err != nil {
-			return fmt.Errorf("bootstrap: create tenant: %w", err)
+		// A setup after a reset reuses the admin's existing user and tenant (the user's
+		// email is unique), so re-running setup with the same email works. Otherwise
+		// the founding tenant is the admin's own personal shelf (design D7); the
+		// common `default` pool stays the shared public-read shelf. The setup key
+		// belongs to the admin user, who owns that tenant and holds
+		// system:memory#admin in their own right. GrantTenantUser creates the
+		// tenant_users row — its id is the subject the authlet resolver later maps
+		// the login to — and the owner tuple. Everything is in this transaction, so a
+		// failure rolls the whole bootstrap back.
+		existing, err := authzseed.FindUserByEmail(ctx, tx, adminEmail)
+		if errors.Is(err, authzseed.ErrAmbiguousEmail) {
+			return fmt.Errorf("%w: several users match %q; resolve the duplicate first", apperr.ErrInvalidInput, adminEmail)
 		}
-		pt, k, err := txSvc.CreateAPIKey(adminCtx, tenant.ID, keyLabel, nil, nil)
+		if err != nil {
+			return fmt.Errorf("bootstrap: look up admin user: %w", err)
+		}
+		var tu *models.TenantUser
+		var tenant *models.Tenant
+		if existing != nil {
+			tu = existing
+			tenant, err = txSvc.tenants.GetByID(ctx, existing.TenantID)
+			if err != nil {
+				return fmt.Errorf("bootstrap: load admin tenant: %w", err)
+			}
+			if spec.TenantName != "" && spec.TenantName != tenant.Name {
+				return fmt.Errorf("%w: %q already belongs to the tenant %q; omit the tenant name or use that one",
+					apperr.ErrInvalidInput, adminEmail, tenant.Name)
+			}
+		} else {
+			tenant, err = txSvc.CreateTenant(adminCtx, tenantName, "", models.TenantTypePersonal)
+			if isNameUniqueViolation(err) {
+				return fmt.Errorf("%w: a tenant named %q already exists; pick another tenant name", apperr.ErrInvalidInput, tenantName)
+			}
+			if err != nil {
+				return fmt.Errorf("bootstrap: create tenant: %w", err)
+			}
+			tu, err = txSvc.GrantTenantUser(adminCtx, adminEmail, tenant.ID, models.TenantUserRoleOwner)
+			if err != nil {
+				return fmt.Errorf("bootstrap: grant admin user: %w", err)
+			}
+		}
+		adminSubject := tu.ID.String()
+		if err := txSvc.authz.Write(ctx, authzseed.SystemAdmin(adminSubject)); err != nil {
+			return fmt.Errorf("bootstrap: seed admin user system admin: %w", err)
+		}
+		pt, k, err := txSvc.mintAPIKey(adminCtx, tenant.ID, keyLabel, adminSubject, nil)
 		if err != nil {
 			return fmt.Errorf("bootstrap: create admin key: %w", err)
 		}
-		// The founding key subject is tenant#owner of the founding personal tenant
-		// (design D7/personal-owner-role: the founding user is BOTH system#admin and
-		// tenant#owner of it). CreateAPIKey already seeded tenant membership; upgrade
-		// it to owner. Unlike the best-effort member seed, this must not silently
-		// drop, so a failure rolls the whole bootstrap back.
-		if err := txSvc.authz.Write(ctx, authzseed.TenantOwner(tenant.ID, authzseed.APIKeySubjectID(*k))); err != nil {
-			return fmt.Errorf("bootstrap: seed founding tenant owner: %w", err)
+		if err := tx.Model(&models.APIKey{}).Where("id = ?", k.ID).Update("setup_key", true).Error; err != nil {
+			return fmt.Errorf("bootstrap: mark setup key: %w", err)
 		}
-		// Seed system:memory#admin for the key's subject via authzseed. Unlike the
-		// best-effort seedTuple used for tenant edges, a failure here must roll the
-		// transaction back: we never commit an "admin" key that lacks the admin tuple.
-		if err := txSvc.authz.Write(ctx, authzseed.SystemAdmin(authzseed.APIKeySubjectID(*k))); err != nil {
-			return fmt.Errorf("bootstrap: seed system admin: %w", err)
-		}
-		// Admin-email seeding (design D4): when an operator email is supplied and the
-		// OAuth login path is configured, map it to the new (personal) tenant as its
-		// owner via the same lifecycle method the admin API uses — creating the
-		// tenant_users row the authlet resolver needs plus the owner tuple. Inside the
-		// transaction so the mapping is atomic with the tenant+key; a failure rolls the
-		// whole bootstrap back. The admin API key is still minted and returned for the
-		// API/MCP path. The founding operator's system-wide reach comes from the
-		// system#admin tuple seeded just below, not from a tenant#admin tuple.
-		if shouldSeedAdminEmail(spec.AdminEmail, s.OAuthConfigured) {
-			tu, err := txSvc.GrantTenantUser(adminCtx, spec.AdminEmail, tenant.ID, models.TenantUserRoleOwner)
-			if err != nil {
-				return fmt.Errorf("bootstrap: grant admin email: %w", err)
-			}
-			// The founding email must hold system:memory#admin exactly like the founding
-			// key, or the admin console (adminOnly/IsAdmin gate on system:memory#admin)
-			// rejects it. The OAuth login path resolves the email to the tenant_users.id
-			// subject (UserContextBridge), the same id GrantTenantUser used for its
-			// member/admin tuples, so seed system admin on that subject. Like the key
-			// seed above, a failure here rolls the whole bootstrap back.
-			if err := txSvc.authz.Write(ctx, authzseed.SystemAdmin(tu.ID.String())); err != nil {
-				return fmt.Errorf("bootstrap: seed admin email system admin: %w", err)
-			}
-		}
+		k.SetupKey = true
 		plaintext, key = pt, k
 		return nil
 	})
@@ -2575,16 +2582,13 @@ func (s *MemoryService) Bootstrap(ctx context.Context, token string, spec Bootst
 
 // ResetBootstrap is the operator-only break-glass reset (design D5, spec:
 // *Break-glass reset*). In ONE transaction it deletes every system:memory#admin
-// tuple and the API key(s) behind each one's subject — nothing else. Tenants,
-// documents, sections, and any non-admin API key are left untouched. After it
-// commits, HasAnyAdmin is false again and the instance re-arms for Bootstrap
-// (the next server boot generates and logs a fresh bootstrap token).
-//
-// This mirrors Bootstrap's seeding in reverse: Bootstrap mints an admin key and
-// writes authzseed.SystemAdmin(authzseed.APIKeySubjectID(key)); this reads those
-// tuples back, uses APIKeySubjectID's resolution (via the repo's FindBySubjectID)
-// to find the key(s) that produced each subject, deletes the key(s), then deletes
-// the tuple.
+// tuple and the setup key(s) Bootstrap issued — nothing else. Tenants, users,
+// documents, sections, and every other key, including the admin's own keys, are
+// left untouched. After it commits, HasAnyAdmin is false again and the instance
+// re-arms for Bootstrap (the next server boot generates and logs a fresh
+// bootstrap token); a new setup reuses the admin user with the same email. A
+// deployment set up before the marker existed has no setup key, so only the
+// tuples go.
 //
 // Security-critical: this function has no HTTP route and must never gain one
 // (spec: *Reset cannot be triggered over the network*) — the only caller is the
@@ -2601,16 +2605,10 @@ func (s *MemoryService) ResetBootstrap(ctx context.Context) error {
 			return fmt.Errorf("reset: read admin tuples: %w", err)
 		}
 
+		if err := tx.Where("setup_key = ?", true).Delete(&models.APIKey{}).Error; err != nil {
+			return fmt.Errorf("reset: delete setup keys: %w", err)
+		}
 		for _, t := range adminTuples {
-			keys, err := txSvc.keys.FindBySubjectID(ctx, t.SubjectID)
-			if err != nil {
-				return fmt.Errorf("reset: find keys for admin subject %s: %w", t.SubjectID, err)
-			}
-			for _, k := range keys {
-				if err := txSvc.keys.Delete(ctx, k.ID); err != nil {
-					return fmt.Errorf("reset: delete admin key %s: %w", k.ID, err)
-				}
-			}
 			if err := txSvc.authz.Delete(ctx, t); err != nil {
 				return fmt.Errorf("reset: delete admin tuple for subject %s: %w", t.SubjectID, err)
 			}
@@ -2676,9 +2674,13 @@ func (s *MemoryService) GrantTenantUser(ctx context.Context, email string, tenan
 		if err := s.db.WithContext(ctx).Create(tu).Error; err != nil {
 			return nil, fmt.Errorf("create tenant_user: %w", err)
 		}
-		s.seedTuple(ctx, authzseed.TenantMember(tenantID, tu.ID.String()))
+		if err := s.seedTuple(ctx, authzseed.TenantMember(tenantID, tu.ID.String())); err != nil {
+			return nil, err
+		}
 		if tuple, ok := roleElevatedTuple(tenantID, role, tu.ID.String()); ok {
-			s.seedTuple(ctx, tuple)
+			if err := s.seedTuple(ctx, tuple); err != nil {
+				return nil, err
+			}
 		}
 		return tu, nil
 	}
@@ -2688,12 +2690,9 @@ func (s *MemoryService) GrantTenantUser(ctx context.Context, email string, tenan
 	// tuple seed went through best-effort seedTuple, which LOGS-and-SWALLOWS authz
 	// write errors — leaving a committed user with no membership tuple (no access at
 	// all) while returning success (B11). Create the row inside a transaction and
-	// write the member (+admin/owner) tuple with hard-failing semantics; a tuple
-	// failure rolls the row back so no access-less user is ever committed. The tuple
-	// store is a separate abstraction (authz.Store), so the DB transaction guards the
-	// observable invariant — no committed tenant_users row without its tuples — while
-	// a rolled-back attempt may leave a harmless orphan tuple (a grant to a subject id
-	// that never came to exist).
+	// write the member (+admin/owner) tuple with hard-failing semantics through a
+	// store bound to the same transaction; a tuple failure rolls the row back and
+	// the tuples with it.
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if tenant.Type == models.TenantTypePersonal {
 			// Serialize concurrent grants to the same personal tenant: lock the tenant
@@ -2714,16 +2713,16 @@ func (s *MemoryService) GrantTenantUser(ctx context.Context, email string, tenan
 		if err := tx.Create(tu).Error; err != nil {
 			return fmt.Errorf("create tenant_user: %w", err)
 		}
-		if err := s.authz.Write(ctx, authzseed.TenantMember(tenantID, tu.ID.String())); err != nil {
+		txAuthz := s.withTx(tx).authz
+		if err := txAuthz.Write(ctx, authzseed.TenantMember(tenantID, tu.ID.String())); err != nil {
 			return fmt.Errorf("seed tenant member tuple: %w", err)
 		}
 		if tuple, ok := roleElevatedTuple(tenantID, role, tu.ID.String()); ok {
-			if err := s.authz.Write(ctx, tuple); err != nil {
+			if err := txAuthz.Write(ctx, tuple); err != nil {
 				return fmt.Errorf("seed tenant %s tuple: %w", role, err)
 			}
 		}
-		// A runtime admin grant must seed the svc-admin tuple now, not wait for boot.
-		return s.syncServicePrincipalAdmin(ctx, tx, tenantID)
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -2775,37 +2774,30 @@ func (s *MemoryService) UpdateTenantUserRole(ctx context.Context, email, role st
 		return &tu, nil
 	}
 
-	// The role UPDATE and all tuple writes/deletes must be all-or-nothing.
-	// Previously the row was committed via s.db.Update and the tuple sync went
-	// through best-effort seed/unseed, which LOGS-and-SWALLOWS authz errors —
-	// leaving a committed role that disagrees with its tuples in the fail-OPEN
-	// direction (row says member, admin tuple retained). The tuple store is a
-	// separate abstraction (authz.Store) from the gorm tx, so the DB transaction
-	// guards the observable invariant: a committed role never disagrees with its
-	// tuples in the fail-open direction. Any authz failure rolls the row back —
-	// worst case is fail-CLOSED (row says admin, admin tuple already gone), which
-	// is safe and strictly better than the old best-effort path that retained
-	// privilege on a swallowed error.
+	// The role UPDATE and all tuple writes/deletes are all-or-nothing: the tuples go
+	// through a store bound to the transaction, so a failure rolls back the row and
+	// the tuples together and a committed role always matches its tuples.
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.TenantUser{}).Where("id = ?", tu.ID).Update("role", role).Error; err != nil {
 			return fmt.Errorf("update tenant_user role: %w", err)
 		}
+		txAuthz := s.withTx(tx).authz
 		if tuple, ok := roleElevatedTuple(tu.TenantID, role, tu.ID.String()); ok {
-			if err := s.authz.Write(ctx, tuple); err != nil {
+			if err := txAuthz.Write(ctx, tuple); err != nil {
 				return fmt.Errorf("seed role tuple: %w", err)
 			}
 		}
 		if role != models.TenantUserRoleAdmin {
-			if err := s.authz.Delete(ctx, authzseed.TenantAdmin(tu.TenantID, tu.ID.String())); err != nil {
+			if err := txAuthz.Delete(ctx, authzseed.TenantAdmin(tu.TenantID, tu.ID.String())); err != nil {
 				return fmt.Errorf("remove admin tuple: %w", err)
 			}
 		}
 		if role != models.TenantUserRoleOwner {
-			if err := s.authz.Delete(ctx, authzseed.TenantOwner(tu.TenantID, tu.ID.String())); err != nil {
+			if err := txAuthz.Delete(ctx, authzseed.TenantOwner(tu.TenantID, tu.ID.String())); err != nil {
 				return fmt.Errorf("remove owner tuple: %w", err)
 			}
 		}
-		return s.syncServicePrincipalAdmin(ctx, tx, tu.TenantID)
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -2833,25 +2825,22 @@ func (s *MemoryService) RevokeTenantUser(ctx context.Context, email string) erro
 		return nil
 	}
 
-	// The row delete and its tuple removals must be all-or-nothing (mirrors
-	// UpdateTenantUserRole): a swallowed unseed used to leave live membership/admin
-	// tuples for a revoked user. The gorm tx guards the DB row; any authz Delete
-	// failure rolls the row back — worst case is fail-CLOSED (tuple gone, row still
-	// present), which is safe. syncServicePrincipalAdmin reconciles the svc-admin
-	// grant against the tx (revoking the last admin drops it).
+	// The row delete and its tuple removals are all-or-nothing (mirrors
+	// UpdateTenantUserRole): the tuple deletes run on a transaction-bound store.
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("id = ?", tu.ID).Delete(&models.TenantUser{}).Error; err != nil {
 			return fmt.Errorf("delete tenant_user: %w", err)
 		}
-		if err := s.authz.Delete(ctx, authzseed.TenantMember(tu.TenantID, tu.ID.String())); err != nil {
+		txAuthz := s.withTx(tx).authz
+		if err := txAuthz.Delete(ctx, authzseed.TenantMember(tu.TenantID, tu.ID.String())); err != nil {
 			return fmt.Errorf("remove member tuple: %w", err)
 		}
 		if tuple, ok := roleElevatedTuple(tu.TenantID, tu.Role, tu.ID.String()); ok {
-			if err := s.authz.Delete(ctx, tuple); err != nil {
+			if err := txAuthz.Delete(ctx, tuple); err != nil {
 				return fmt.Errorf("remove role tuple: %w", err)
 			}
 		}
-		return s.syncServicePrincipalAdmin(ctx, tx, tu.TenantID)
+		return nil
 	})
 	if err != nil {
 		return err
@@ -3538,58 +3527,91 @@ func (s *MemoryService) DeleteTenant(ctx context.Context, id uuid.UUID) error {
 	return s.tenants.Delete(ctx, id)
 }
 
-// CreateAPIKey mints a key for a tenant. subjectID pins the key to an authorization
-// subject; nil/empty defaults to the tenant service principal ("svc:<tenant_id>").
-// The subject is granted tenant membership (idempotent).
+// CreateAPIKey mints a key for a tenant, always bound to a user (see
+// resolveKeySubject); the subject is granted tenant membership (idempotent).
 func (s *MemoryService) CreateAPIKey(ctx context.Context, tenantID uuid.UUID, label string, subjectID *string, expiresAt *time.Time) (string, *models.APIKey, error) {
 	tenant, err := s.tenants.GetByID(ctx, tenantID)
 	if err != nil {
 		return "", nil, err
 	}
 	// Authorization (personal-owner-role D4 + tenant-self-service-lock): a system
-	// admin may mint a key for any (personal) tenant and pin it to any subject. A
-	// non-system-admin must satisfy the tenant's self-service policy — "open" ⇒
-	// manager (personal owners qualify via owner ⇒ manager, enabling owner
-	// self-service), "admin_only" ⇒ admin (excludes personal owners) — and may only
-	// mint a key for their OWN subject (the foreign-subject pin below is admin-only).
+	// admin may mint a key for any personal tenant. A non-system-admin must satisfy
+	// the tenant's self-service policy — "open" ⇒ manager (personal owners qualify
+	// via owner ⇒ manager), "admin_only" ⇒ admin (excludes personal owners).
 	if err := s.requireSelfService(ctx, tenant, authz.RelManager); err != nil {
 		return "", nil, err
 	}
-	isSysAdmin := s.isAdmin(ctx)
 	// Operation-validity (not an access decision — type never gates Check): API
 	// keys are a personal-tenant affordance. A shared tenant is reached via its
 	// members' own identities + ACL, so a tenant-scoped key has no purpose.
 	if tenant.Type == models.TenantTypeShared {
 		return "", nil, fmt.Errorf("%w: API keys cannot be created for a shared tenant", apperr.ErrInvalidInput)
 	}
-	if subjectID != nil && *subjectID == "" {
-		subjectID = nil
+	subject, err := s.resolveKeySubject(ctx, tenantID, s.isAdmin(ctx), subjectID)
+	if err != nil {
+		return "", nil, err
 	}
-	// A system admin may pin to any subject (incl. nil ⇒ the tenant service
-	// principal). A self-serving non-admin (personal owner) is scoped to their OWN
-	// subject and may NEVER mint a key for the service principal or a foreign
-	// subject: svc:<tenant> can carry residual elevated grants (e.g. a prior
-	// seedAdminServicePrincipals system#admin), so an unpinned/svc key here would
-	// be a privilege escalation. Pinning to the caller's own owner subject yields
-	// an owner-scoped key with no more power than the caller already holds.
+	return s.mintAPIKey(ctx, tenantID, label, subject, expiresAt)
+}
+
+// resolveKeySubject decides which user a new key belongs to; the result is never
+// empty and never a svc:* principal. A non-admin gets their own subject and may
+// not name another. An admin may name a user with membership in the tenant, or
+// omit it to use the tenant's single owner (zero or several owners is an error).
+func (s *MemoryService) resolveKeySubject(ctx context.Context, tenantID uuid.UUID, isSysAdmin bool, requested *string) (string, error) {
+	want := ""
+	if requested != nil {
+		want = *requested
+	}
+	if want == authz.Wildcard {
+		return "", fmt.Errorf(`%w: subject_id cannot be the wildcard "*"`, apperr.ErrInvalidInput)
+	}
+	if strings.HasPrefix(want, authz.ServicePrincipalPrefix) {
+		return "", fmt.Errorf("%w: subject_id cannot start with %q", apperr.ErrInvalidInput, authz.ServicePrincipalPrefix)
+	}
 	if !isSysAdmin {
 		subj, ok := auth.SubjectFromContext(ctx)
-		if !ok || subj.ID == "" {
-			return "", nil, fmt.Errorf("%w: cannot determine caller subject for key creation", apperr.ErrInvalidInput)
+		if !ok || subj.ID == "" || strings.HasPrefix(subj.ID, authz.ServicePrincipalPrefix) {
+			return "", fmt.Errorf("%w: cannot determine caller user for key creation", apperr.ErrInvalidInput)
 		}
-		if subjectID != nil && *subjectID != subj.ID {
-			return "", nil, fmt.Errorf("%w: only a system admin may pin an API key to another subject", apperr.ErrInvalidInput)
+		if want != "" && want != subj.ID {
+			return "", fmt.Errorf("%w: only a system admin may pin an API key to another subject", apperr.ErrInvalidInput)
 		}
-		subjectID = &subj.ID
+		return subj.ID, nil
 	}
-	// A wildcard subject would seed a user:* tuple — public membership. Even
-	// though Check no longer honors user:* on privileged relations (subject
-	// typing), this is the only reachable write path that could create such a
-	// tuple, so reject it at the source. Only a system admin could reach here
-	// with "*" (a non-admin's subject is forced to their own id above).
-	if subjectID != nil && *subjectID == authz.Wildcard {
-		return "", nil, fmt.Errorf(`%w: subject_id cannot be the wildcard "*"`, apperr.ErrInvalidInput)
+	if want != "" {
+		if s.authzEngine == nil {
+			return "", fmt.Errorf("%w: cannot verify tenant membership of subject %q", apperr.ErrInvalidInput, want)
+		}
+		member, err := s.authzEngine.Check(ctx, authz.TypeTenant, tenantID.String(), authz.RelMember, authz.TypeUser, want)
+		if err != nil {
+			return "", fmt.Errorf("check subject membership: %w", err)
+		}
+		if !member {
+			return "", fmt.Errorf("%w: subject %q is not a member of tenant %s", apperr.ErrInvalidInput, want, tenantID)
+		}
+		return want, nil
 	}
+	if s.authz == nil {
+		return "", fmt.Errorf("%w: cannot determine the tenant owner without an authz store", apperr.ErrInvalidInput)
+	}
+	owners, err := authzseed.TenantOwnerUsers(ctx, s.authz, s.db, tenantID)
+	if err != nil {
+		return "", fmt.Errorf("find tenant owner: %w", err)
+	}
+	switch len(owners) {
+	case 1:
+		return owners[0], nil
+	case 0:
+		return "", fmt.Errorf("%w: tenant %s has no owner user; pass subject_id", apperr.ErrInvalidInput, tenantID)
+	default:
+		return "", fmt.Errorf("%w: tenant %s has several owners; pass subject_id", apperr.ErrInvalidInput, tenantID)
+	}
+}
+
+// mintAPIKey creates the key row bound to subject and seeds the subject's tenant
+// membership (idempotent).
+func (s *MemoryService) mintAPIKey(ctx context.Context, tenantID uuid.UUID, label, subject string, expiresAt *time.Time) (string, *models.APIKey, error) {
 	plaintext, hash, err := auth.GenerateAPIKey()
 	if err != nil {
 		return "", nil, fmt.Errorf("generate key: %w", err)
@@ -3599,14 +3621,15 @@ func (s *MemoryService) CreateAPIKey(ctx context.Context, tenantID uuid.UUID, la
 		KeyHash:   hash,
 		Label:     label,
 		Prefix:    auth.KeyPrefix(plaintext),
-		SubjectID: subjectID,
+		SubjectID: &subject,
 		ExpiresAt: expiresAt,
 	}
 	if err := s.keys.Create(ctx, key); err != nil {
 		return "", nil, fmt.Errorf("create key: %w", err)
 	}
-	// Lifecycle seeding: ensure the key's subject is a member of the tenant.
-	s.seedTuple(ctx, authzseed.TenantMember(tenantID, authzseed.APIKeySubjectID(*key)))
+	if err := s.seedTuple(ctx, authzseed.TenantMember(tenantID, subject)); err != nil {
+		return "", nil, err
+	}
 	return plaintext, key, nil
 }
 
@@ -3640,36 +3663,36 @@ func (s *MemoryService) RotateAPIKey(ctx context.Context, keyID uuid.UUID, grace
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, "id = ?", old.ID).Error; err != nil {
 			return fmt.Errorf("lock old key: %w", err)
 		}
-		// Mint the replacement (same tenant/label/subject as old).
+		// Mint the replacement from the locked row (same tenant/label/subject).
 		plaintext, hash, gerr := auth.GenerateAPIKey()
 		if gerr != nil {
 			return fmt.Errorf("generate key: %w", gerr)
 		}
 		newKey = &models.APIKey{
-			TenantID:  old.TenantID,
+			TenantID:  locked.TenantID,
 			KeyHash:   hash,
-			Label:     old.Label,
+			Label:     locked.Label,
 			Prefix:    auth.KeyPrefix(plaintext),
-			SubjectID: old.SubjectID,
+			SubjectID: locked.SubjectID,
+			SetupKey:  locked.SetupKey,
 			ExpiresAt: nil,
 		}
 		if err := txKeys.Create(ctx, newKey); err != nil {
 			return fmt.Errorf("create key: %w", err)
 		}
-		// Seed the member tuple with HARD-FAILING authz.Write (like B11) so a tuple
-		// failure rolls back the new key. (old.SubjectID is a real subject, never "*".)
+		// Hard-failing, transaction-bound write: a tuple failure rolls back the new key.
 		if s.authz != nil {
-			if err := s.authz.Write(ctx, authzseed.TenantMember(old.TenantID, authzseed.APIKeySubjectID(*newKey))); err != nil {
+			if err := s.withTx(tx).authz.Write(ctx, authzseed.TenantMember(locked.TenantID, authzseed.APIKeySubjectID(*newKey))); err != nil {
 				return fmt.Errorf("seed key member tuple: %w", err)
 			}
 		}
 		// Retire the predecessor inside the same tx.
 		if grace > 0 {
 			expiry := time.Now().Add(grace)
-			if err := txKeys.SetExpiry(ctx, old.ID, &expiry); err != nil {
+			if err := txKeys.SetExpiry(ctx, locked.ID, &expiry); err != nil {
 				return fmt.Errorf("set grace expiry on old key: %w", err)
 			}
-		} else if err := txKeys.Revoke(ctx, old.ID); err != nil {
+		} else if err := txKeys.Revoke(ctx, locked.ID); err != nil {
 			return fmt.Errorf("revoke old key: %w", err)
 		}
 		rotatedPlaintext = plaintext
@@ -3860,6 +3883,11 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 	if !s.authorize(ctx, authz.TypeDocument, targetID.String(), targetRel) {
 		return nil, fmt.Errorf("%w: not authorized on target document %s", apperr.ErrInvalidInput, targetID)
 	}
+	// Superseding archives the target and deletes its sections, so it takes the
+	// manager floor like a delete.
+	if edgeType == models.EdgeSupersedes && !s.CanManageTenant(ctx, target.TenantID) {
+		return nil, fmt.Errorf("%w: manager access required to supersede document %s", apperr.ErrInvalidInput, targetID)
+	}
 
 	subj, _ := s.actorFields(ctx)
 	edge := &models.Edge{
@@ -3887,6 +3915,22 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 		}
 		result.Edge = created
 		if wasNew && edgeType == models.EdgeSupersedes {
+			// Snapshot the live target (archived ones are already purged) before its
+			// sections go, so the supersede is recoverable from history.
+			if live, gerr := txDocs.GetByID(ctx, repository.ReadTenants(target.TenantID), targetID); gerr == nil && s.historyEnabledFor(ctx, target.TenantID) {
+				actor, email := s.actorFields(ctx)
+				s.logMutationTx(ctx, tx, repository.MutationEvent{
+					TenantID:     target.TenantID,
+					DocumentID:   targetID,
+					DocumentPath: live.Path(),
+					OpType:       models.MutationOpDeleteDocument,
+					ActorSubject: actor,
+					ActorEmail:   email,
+					Before:       docBeforeSnapshot(live),
+				})
+			} else if gerr != nil && !errors.Is(gerr, apperr.ErrNotFound) {
+				return gerr
+			}
 			n, aerr := txDocs.ArchiveByID(ctx, targetID, models.ArchiveReasonSuperseded)
 			if aerr != nil {
 				return aerr
@@ -4222,4 +4266,13 @@ func parseMarkdown(content string) (string, []parsedSection) {
 	}
 
 	return title, sections
+}
+
+func isASCII(s string) bool {
+	for _, r := range s {
+		if r > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
 }

@@ -3,9 +3,14 @@
 package authzseed_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -128,9 +133,6 @@ func TestBackfill_IdempotentAndExpected(t *testing.T) {
 		authzseed.DocumentTenantEdge(dA.ID, tA.ID),
 		authzseed.DocumentTenantEdge(dB.ID, tB.ID),
 		authzseed.TenantMember(tB.ID, explicit), // key B's explicit subject
-		// tenant B has an admin tenant_user, so its svc principal is a global
-		// admin (operator API-key admin gap fix).
-		authzseed.SystemAdmin(svcB),
 	}
 	for _, tp := range expect {
 		if !set2[tupleKey(tp)] {
@@ -144,9 +146,9 @@ func TestBackfill_IdempotentAndExpected(t *testing.T) {
 		authzseed.TenantMember(tA.ID, tuAdmin.ID.String()),
 		authzseed.TenantAdmin(tA.ID, tuAdmin.ID.String()),
 		authzseed.TenantMember(tA.ID, explicit),
-		// tenant A has only a member tenant_user, so its svc principal must NOT
-		// be a global admin.
+		// svc principals are tenant members only, never global admins.
 		authzseed.SystemAdmin(svcA),
+		authzseed.SystemAdmin(svcB),
 	}
 	for _, tp := range forbidden {
 		if set2[tupleKey(tp)] {
@@ -190,16 +192,14 @@ func TestBootstrapAdmins_SeedsConfiguredSkipsUnknown(t *testing.T) {
 	if !after[tu.ID.String()] {
 		t.Fatalf("expected system admin for %s (subject %s)", adminEmail, tu.ID)
 	}
-	// The admin tenant's service principal was also granted system admin, so
-	// operator API keys (svc:<tenant>) keep the admin tool surface.
-	svc := authz.ServicePrincipalID(tid.String())
-	if !after[svc] {
-		t.Fatalf("expected system admin for admin tenant svc principal %s", svc)
+	// The tenant's service principal is no longer granted system admin.
+	if svc := authz.ServicePrincipalID(tid.String()); after[svc] {
+		t.Fatalf("svc principal %s must not be a system admin", svc)
 	}
-	// Two new subjects were added: the configured admin's tenant_user id and its
-	// tenant service principal. ghost@x (no tenant_user) was skipped.
-	if len(after) != len(before)+2 {
-		t.Fatalf("expected exactly 2 new system admins (human + svc; ghost skipped), before=%d after=%d", len(before), len(after))
+	// Exactly one new subject: the configured admin's tenant_user id. ghost@x (no
+	// tenant_user) was skipped.
+	if len(after) != len(before)+1 {
+		t.Fatalf("expected exactly 1 new system admin (ghost skipped), before=%d after=%d", len(before), len(after))
 	}
 
 	// Idempotent: a second run adds nothing.
@@ -212,55 +212,198 @@ func TestBootstrapAdmins_SeedsConfiguredSkipsUnknown(t *testing.T) {
 	}
 }
 
-// TestBootstrapAdmins_GrantsAdminTenantServicePrincipal reproduces the live
-// deploy state (0398d7a): an admin tenant's API key with no subject_id resolves
-// to svc:<tenant>, which backfill only made a member. BootstrapAdmins must
-// promote that svc principal to system admin (operator API-key gap); a
-// non-admin tenant's svc principal must NOT be promoted; grant is idempotent.
-func TestBootstrapAdmins_GrantsAdminTenantServicePrincipal(t *testing.T) {
+// TestBootstrapAdmins_RevokesServicePrincipalAdmin: a boot never leaves system
+// admin on a tenant's svc principal, whatever the tenant's type or users; real
+// admin users keep theirs.
+func TestBootstrapAdmins_RevokesServicePrincipalAdmin(t *testing.T) {
 	db := openPG(t)
 	ctx := context.Background()
 	store := authz.NewPostgresStore(db)
 
-	adminTenant := models.Tenant{ID: uuid.New(), Name: "adm-" + uuid.NewString()}
-	nonAdminTenant := models.Tenant{ID: uuid.New(), Name: "reg-" + uuid.NewString()}
+	adminTenant := models.Tenant{ID: uuid.New(), Name: "adm-" + uuid.NewString(), Type: models.TenantTypeShared}
+	personalTenant := models.Tenant{ID: uuid.New(), Name: "per-" + uuid.NewString(), Type: models.TenantTypePersonal}
 	mustCreate(t, db, &adminTenant)
-	mustCreate(t, db, &nonAdminTenant)
-
+	mustCreate(t, db, &personalTenant)
 	adminTU := models.TenantUser{ID: uuid.New(), Email: "adm-" + uuid.NewString() + "@x", TenantID: adminTenant.ID, Role: models.TenantUserRoleAdmin}
-	memberTU := models.TenantUser{ID: uuid.New(), Email: "mem-" + uuid.NewString() + "@x", TenantID: nonAdminTenant.ID, Role: models.TenantUserRoleMember}
 	mustCreate(t, db, &adminTU)
-	mustCreate(t, db, &memberTU)
 
-	svcAdmin := authz.ServicePrincipalID(adminTenant.ID.String())
-	svcNonAdmin := authz.ServicePrincipalID(nonAdminTenant.ID.String())
-
-	// Pre-state: svc principal is only a tenant member (as backfill left it on
-	// the live cutover), not yet a system admin.
-	if err := store.Write(ctx, authzseed.TenantMember(adminTenant.ID, svcAdmin)); err != nil {
-		t.Fatalf("seed svc member: %v", err)
+	svcOf := func(tn models.Tenant) string { return authz.ServicePrincipalID(tn.ID.String()) }
+	for _, subj := range []string{svcOf(adminTenant), svcOf(personalTenant), adminTU.ID.String()} {
+		if err := store.Write(ctx, authzseed.SystemAdmin(subj)); err != nil {
+			t.Fatalf("seed old grant: %v", err)
+		}
 	}
 
-	// Empty allowlist on purpose: the svc-principal grant is independent of
-	// ADMIN_ALLOWED_EMAILS — keyed on tenant_user role only.
-	if err := authzseed.BootstrapAdmins(ctx, store, db, nil, nil); err != nil {
-		t.Fatalf("bootstrap: %v", err)
+	for i := 0; i < 2; i++ { // second run: idempotent
+		if err := authzseed.BootstrapAdmins(ctx, store, db, nil, nil); err != nil {
+			t.Fatalf("bootstrap: %v", err)
+		}
+		admins := systemAdminSubjects(t, store)
+		if admins[svcOf(adminTenant)] || admins[svcOf(personalTenant)] {
+			t.Errorf("svc principals must lose system admin")
+		}
+		if !admins[adminTU.ID.String()] {
+			t.Errorf("real admin user grant must be kept")
+		}
+	}
+}
+
+// TestBackfill_BindsUserlessKeysToOwner: a live subject-less key of a
+// single-owner tenant becomes that owner's key (and grants no rights); a tenant
+// with several owners, and a revoked key, are left alone; a rerun changes nothing.
+func TestBackfill_BindsUserlessKeysToOwner(t *testing.T) {
+	db := openPG(t)
+	ctx := context.Background()
+	store := authz.NewPostgresStore(db)
+
+	single := models.Tenant{ID: uuid.New(), Name: "s-" + uuid.NewString(), Type: models.TenantTypePersonal}
+	multi := models.Tenant{ID: uuid.New(), Name: "m-" + uuid.NewString(), Type: models.TenantTypePersonal}
+	mustCreate(t, db, &single)
+	mustCreate(t, db, &multi)
+	owner := models.TenantUser{ID: uuid.New(), Email: "o-" + uuid.NewString() + "@x", TenantID: single.ID, Role: models.TenantUserRoleOwner}
+	mustCreate(t, db, &owner)
+	for i := 0; i < 2; i++ {
+		mustCreate(t, db, &models.TenantUser{ID: uuid.New(), Email: "mo-" + uuid.NewString() + "@x", TenantID: multi.ID, Role: models.TenantUserRoleOwner})
+	}
+	revoked := time.Now().Add(-time.Hour)
+	keySingle := models.APIKey{ID: uuid.New(), TenantID: single.ID, KeyHash: uuid.NewString(), Label: "k", Prefix: "p"}
+	keyRevoked := models.APIKey{ID: uuid.New(), TenantID: single.ID, KeyHash: uuid.NewString(), Label: "r", Prefix: "p", RevokedAt: &revoked}
+	keyMulti := models.APIKey{ID: uuid.New(), TenantID: multi.ID, KeyHash: uuid.NewString(), Label: "k", Prefix: "p"}
+	for _, k := range []*models.APIKey{&keySingle, &keyRevoked, &keyMulti} {
+		mustCreate(t, db, k)
 	}
 
+	subjectOf := func(id uuid.UUID) *string {
+		var k models.APIKey
+		if err := db.First(&k, "id = ?", id).Error; err != nil {
+			t.Fatal(err)
+		}
+		return k.SubjectID
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	for i := 0; i < 2; i++ {
+		if err := authzseed.Backfill(ctx, store, db); err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if got := subjectOf(keySingle.ID); got == nil || *got != owner.ID.String() {
+			t.Fatalf("single-owner key subject = %v, want %s", got, owner.ID)
+		}
+		if got := subjectOf(keyRevoked.ID); got != nil {
+			t.Errorf("revoked key must stay untouched, got %v", *got)
+		}
+		if got := subjectOf(keyMulti.ID); got != nil {
+			t.Errorf("multi-owner tenant key must stay untouched, got %v", *got)
+		}
+	}
+	if systemAdminSubjects(t, store)[owner.ID.String()] {
+		t.Errorf("binding a key must not make its owner a system admin")
+	}
+	if out := logs.String(); !strings.Contains(out, keyMulti.ID.String()) || !strings.Contains(out, multi.ID.String()) {
+		t.Errorf("expected a warning naming the key and tenant, got %q", out)
+	}
+}
+
+func clearSystemAdmins(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if err := db.Exec("DELETE FROM relation_tuples WHERE object_type = ? AND relation = ?", authz.TypeSystem, authz.RelAdmin).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// upgradeFixture is a pre-upgrade deployment: a personal tenant with one owner
+// user, a subject-less key, and the old seeder's system admin on svc:<tenant>.
+func upgradeFixture(t *testing.T, db *gorm.DB, store authz.Store) (models.TenantUser, models.APIKey, string) {
+	t.Helper()
+	clearSystemAdmins(t, db)
+	tn := models.Tenant{ID: uuid.New(), Name: "up-" + uuid.NewString(), Type: models.TenantTypePersonal}
+	mustCreate(t, db, &tn)
+	owner := models.TenantUser{ID: uuid.New(), Email: "up-" + uuid.NewString() + "@x", TenantID: tn.ID, Role: models.TenantUserRoleOwner}
+	mustCreate(t, db, &owner)
+	key := models.APIKey{ID: uuid.New(), TenantID: tn.ID, KeyHash: uuid.NewString(), Label: "k", Prefix: "p"}
+	mustCreate(t, db, &key)
+	svc := authz.ServicePrincipalID(tn.ID.String())
+	if err := store.Write(context.Background(), authzseed.SystemAdmin(svc)); err != nil {
+		t.Fatal(err)
+	}
+	return owner, key, svc
+}
+
+// Upgrade where the founding owner is not a system admin: the key must keep its
+// admin reach (still on svc:<tenant>), not be bound to a non-admin and locked out.
+func TestUpgrade_OwnerNotAdmin_KeyStaysAdmin(t *testing.T) {
+	db := openPG(t)
+	ctx := context.Background()
+	store := authz.NewPostgresStore(db)
+	owner, key, svc := upgradeFixture(t, db, store)
+
+	for i := 0; i < 2; i++ {
+		if err := authzseed.Backfill(ctx, store, db); err != nil {
+			t.Fatal(err)
+		}
+		if err := authzseed.BootstrapAdmins(ctx, store, db, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		var got models.APIKey
+		if err := db.First(&got, "id = ?", key.ID).Error; err != nil || got.SubjectID != nil {
+			t.Fatalf("key must stay unbound (err=%v, subject=%v)", err, got.SubjectID)
+		}
+		if !systemAdminSubjects(t, store)[svc] {
+			t.Fatalf("svc grant must stay while the owner %s is not an admin", owner.ID)
+		}
+	}
+}
+
+// Upgrade where the owner is an admin in their own right (allowlisted): the key
+// is bound to them and the svc grant is revoked.
+func TestUpgrade_OwnerIsAdmin_KeyBoundAndSvcRevoked(t *testing.T) {
+	db := openPG(t)
+	ctx := context.Background()
+	store := authz.NewPostgresStore(db)
+	owner, key, svc := upgradeFixture(t, db, store)
+
+	if err := authzseed.Backfill(ctx, store, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := authzseed.BootstrapAdmins(ctx, store, db, []string{owner.Email}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var got models.APIKey
+	if err := db.First(&got, "id = ?", key.ID).Error; err != nil || got.SubjectID == nil || *got.SubjectID != owner.ID.String() {
+		t.Fatalf("key must be bound to the owner (err=%v, subject=%v)", err, got.SubjectID)
+	}
 	admins := systemAdminSubjects(t, store)
-	if !admins[svcAdmin] {
-		t.Errorf("expected system:memory#admin@user:%s (admin tenant svc principal)", svcAdmin)
+	if admins[svc] || !admins[owner.ID.String()] {
+		t.Fatalf("svc grant must be revoked and the owner stay admin: %v", admins)
 	}
-	if admins[svcNonAdmin] {
-		t.Errorf("non-admin tenant svc principal %s must NOT be system admin", svcNonAdmin)
-	}
+}
 
-	// Idempotent: re-running writes no duplicate svc admin tuple.
-	before := len(admins)
-	if err := authzseed.BootstrapAdmins(ctx, store, db, nil, nil); err != nil {
-		t.Fatalf("bootstrap re-run: %v", err)
+// Two users whose emails differ only by case: lookups refuse to pick one, and the
+// allowlist seeding grants neither.
+func TestFindUserByEmail_AmbiguousIsRefused(t *testing.T) {
+	db := openPG(t)
+	ctx := context.Background()
+	store := authz.NewPostgresStore(db)
+	tn := models.Tenant{ID: uuid.New(), Name: "amb-" + uuid.NewString(), Type: models.TenantTypeShared}
+	mustCreate(t, db, &tn)
+	base := "amb-" + uuid.NewString() + "@x.test"
+	lower := models.TenantUser{ID: uuid.New(), Email: base, TenantID: tn.ID, Role: models.TenantUserRoleMember}
+	upper := models.TenantUser{ID: uuid.New(), Email: strings.ToUpper(base), TenantID: tn.ID, Role: models.TenantUserRoleMember}
+	mustCreate(t, db, &lower)
+	mustCreate(t, db, &upper)
+
+	if _, err := authzseed.FindUserByEmail(ctx, db, base); !errors.Is(err, authzseed.ErrAmbiguousEmail) {
+		t.Fatalf("err = %v, want ErrAmbiguousEmail", err)
 	}
-	if got := len(systemAdminSubjects(t, store)); got != before {
-		t.Fatalf("svc-principal grant not idempotent: %d -> %d", before, got)
+	if err := authzseed.BootstrapAdmins(ctx, store, db, []string{base}, nil); err != nil {
+		t.Fatal(err)
+	}
+	admins := systemAdminSubjects(t, store)
+	if admins[lower.ID.String()] || admins[upper.ID.String()] {
+		t.Fatalf("neither ambiguous user may be made admin")
 	}
 }

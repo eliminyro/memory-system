@@ -86,10 +86,12 @@ application logs.
 
 While the instance is un-bootstrapped, `GET /bootstrap` serves a dedicated,
 self-contained setup page (styled like `/ui` but with no vendor JS). It always
-shows OAuth status and offers two modes: **MCP tokens** (just provision the
-admin Bearer key) and **OAuth** (additionally seed a founding admin email so a
-human can sign in to `/ui`). Paste the token logged at boot, pick a mode, and
-submit; it calls `POST /bootstrap` below and displays the returned key once.
+shows OAuth status and asks for the **admin email** (required): the admin user is
+created from it, owns the first tenant and holds `system:memory#admin`, and the
+admin API key issued by the page belongs to that user. Paste the token logged at
+boot, enter the email, and submit; it calls `POST /bootstrap` below and displays
+the returned key once. A request without an email is refused (HTTP 400) and
+creates nothing.
 Once an admin exists, every route under `/bootstrap` — the page,
 `POST /bootstrap`, and `GET /bootstrap/config.json` — returns **404**; bootstrap
 is one-shot and the whole surface vanishes once armed.
@@ -112,19 +114,17 @@ curl -X POST https://mem.example.org/bootstrap \
 (`POST /bootstrap` also accepts a form-encoded body with `token` and
 `admin_email` fields, for a plain `curl -d` without `Content-Type: application/json`.)
 
-`admin_email` is optional. The setup page and the `POST /bootstrap` body also
+`admin_email` is required. The setup page and the `POST /bootstrap` body also
 accept an optional **founding tenant name** (see above), which defaults sensibly
 when omitted. Bootstrap issues the founding key with a default label and no
 expiry — the `POST /bootstrap` body takes neither. To set a custom label or a
 TTL, issue a fresh key afterward with `create_api_key` (`label`, optional
-`expires_in_days`) and revoke the founding one. When `admin_email` is set **and**
-OAuth login is configured (`MEMORY_MCP_GOOGLE_CLIENT_ID` /
-`MEMORY_MCP_GOOGLE_CLIENT_SECRET`), that email is granted `system:memory#admin`
-— the same authority as the founding API key — so the operator can sign in at
-`/ui` over OAuth and immediately reach every admin function (tenant, user/ACL,
-and key management). The field is ignored when OAuth isn't configured; the setup
-page then hides it and shows a note that `/ui` stays unavailable until OAuth is
-set up.
+`expires_in_days`) and revoke the founding one. The admin user holds
+`system:memory#admin` in their own right, and the founding key carries that
+user's authority. With OAuth login configured (`MEMORY_MCP_GOOGLE_CLIENT_ID` /
+`MEMORY_MCP_GOOGLE_CLIENT_SECRET`) they sign in at `/ui` with that email and
+immediately reach every admin function (tenant, user/ACL, and key management);
+without OAuth, `/ui` stays unavailable until OAuth is set up.
 
 ---
 
