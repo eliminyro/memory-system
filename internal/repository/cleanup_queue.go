@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -114,6 +115,70 @@ func (r *CleanupQueueRepository) Upsert(ctx context.Context, entry *models.Clean
 		return false, fmt.Errorf("insert cleanup row: %w", err)
 	}
 	return true, nil
+}
+
+// upsertBatchChunk bounds the bind parameters of one batched statement.
+const upsertBatchChunk = 500
+
+// UpsertBatch applies Upsert's rules to many pairs in two statements per chunk:
+// raise the similarity of pairs that are already pending, then insert the pairs
+// that are neither pending nor dismissed. A failed chunk does not stop the rest;
+// it returns the rows inserted, the pairs in failed chunks, and the joined errors.
+func (r *CleanupQueueRepository) UpsertBatch(ctx context.Context, entries []*models.CleanupQueue) (inserted, failed int, err error) {
+	return upsertInChunks(entries, upsertBatchChunk, func(c []*models.CleanupQueue) (int, error) {
+		return r.upsertChunk(ctx, c)
+	})
+}
+
+func upsertInChunks(entries []*models.CleanupQueue, size int, do func([]*models.CleanupQueue) (int, error)) (inserted, failed int, err error) {
+	var errs []error
+	for start := 0; start < len(entries); start += size {
+		end := min(start+size, len(entries))
+		n, cerr := do(entries[start:end])
+		if cerr != nil {
+			failed += end - start
+			errs = append(errs, cerr)
+			continue
+		}
+		inserted += n
+	}
+	return inserted, failed, errors.Join(errs...)
+}
+
+func (r *CleanupQueueRepository) upsertChunk(ctx context.Context, entries []*models.CleanupQueue) (int, error) {
+	values := make([]string, 0, len(entries))
+	args := make([]any, 0, len(entries)*4)
+	for _, e := range entries {
+		e.DocAID, e.DocBID = NormalizePair(e.DocAID, e.DocBID)
+		values = append(values, "(?::uuid, ?::uuid, ?::uuid, ?::float8)")
+		args = append(args, e.TenantID, e.DocAID, e.DocBID, e.Similarity)
+	}
+	vals := strings.Join(values, ", ")
+
+	if err := r.db.WithContext(ctx).Exec(`
+		UPDATE cleanup_queue q SET similarity = v.sim
+		FROM (VALUES `+vals+`) AS v(tenant_id, doc_a_id, doc_b_id, sim)
+		WHERE q.tenant_id = v.tenant_id AND q.doc_a_id = v.doc_a_id AND q.doc_b_id = v.doc_b_id
+		  AND q.resolved_at IS NULL AND v.sim > q.similarity`, args...).Error; err != nil {
+		return 0, fmt.Errorf("refresh similarity: %w", err)
+	}
+
+	// Pairs dismissed as false_positive or ignored are not re-enqueued; a peer
+	// replica's pending row hits the partial unique index and is skipped.
+	dismissed := []string{models.CleanupResolutionFalsePositive, models.CleanupResolutionIgnored}
+	res := r.db.WithContext(ctx).Exec(`
+		INSERT INTO cleanup_queue (tenant_id, doc_a_id, doc_b_id, similarity)
+		SELECT v.tenant_id, v.doc_a_id, v.doc_b_id, v.sim
+		FROM (VALUES `+vals+`) AS v(tenant_id, doc_a_id, doc_b_id, sim)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM cleanup_queue q
+			WHERE q.tenant_id = v.tenant_id AND q.doc_a_id = v.doc_a_id AND q.doc_b_id = v.doc_b_id
+			  AND (q.resolved_at IS NULL OR q.resolution IN ?))
+		ON CONFLICT DO NOTHING`, append(args, dismissed)...)
+	if res.Error != nil {
+		return 0, fmt.Errorf("insert cleanup rows: %w", res.Error)
+	}
+	return int(res.RowsAffected), nil
 }
 
 // isUniqueViolation reports whether err is a Postgres unique-constraint violation

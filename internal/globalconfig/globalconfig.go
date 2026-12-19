@@ -66,6 +66,16 @@ func (a *Accessor) Load(ctx context.Context) error {
 	return nil
 }
 
+// Reload loads instance_config once, swaps in the snapshot and returns the row.
+func (a *Accessor) Reload(ctx context.Context) (*models.InstanceConfig, error) {
+	cfg, err := a.loader.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a.snap.Store(snapshotFrom(cfg))
+	return cfg, nil
+}
+
 // Refresh reloads the snapshot after a write (write-through invalidation).
 func (a *Accessor) Refresh(ctx context.Context) error { return a.Load(ctx) }
 

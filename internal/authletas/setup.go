@@ -8,13 +8,13 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/eliminyro/authlet/pkg/as"
 	"github.com/eliminyro/authlet/pkg/idp"
 	"github.com/eliminyro/authlet/pkg/jwt"
 	"github.com/eliminyro/authlet/pkg/mcp"
-	"github.com/eliminyro/authlet/pkg/rs"
 	"github.com/eliminyro/authlet/pkg/storage"
 	"gorm.io/gorm"
 )
@@ -99,7 +99,7 @@ type Wiring struct {
 // routes resolve.
 func (w *Wiring) Mount(mux *http.ServeMux) {
 	// Trailing "/" makes ServeMux treat PathPrefix as a subtree match.
-	mux.Handle(PathPrefix+"/", http.StripPrefix(PathPrefix, w.AS.Handler()))
+	mux.Handle(PathPrefix+"/", withClaimsMemo(http.StripPrefix(PathPrefix, w.AS.Handler())))
 
 	// Well-known metadata + JWKS: absolute server paths, not under PathPrefix.
 	// GET-restricted so non-GET returns 405.
@@ -211,13 +211,7 @@ func Setup(
 		return nil, fmt.Errorf("as.New: %w", err)
 	}
 
-	jwksClient := rs.NewJWKSClient(urls.issuer+"/.well-known/jwks.json", jwksCacheTTL)
-	bearer := rs.Middleware(rs.Config{
-		ExpectedIssuer:   urls.issuer,
-		ExpectedAudience: urls.audience,
-		JWKS:             jwksClient,
-		ResourceMetadata: urls.prmURL,
-	})
+	bearer := localBearer(newLocalJWKS(mgr.PublishJWKS, jwksCacheTTL), urls.issuer, urls.audience, urls.prmURL)
 
 	prm := mcp.PRMHandler(mcp.PRM{
 		Resource:               urls.audience,
@@ -244,6 +238,43 @@ func Setup(
 // on the unique id — never `tenant_id` with LIMIT 1 — is what makes the claim
 // unambiguous in a shared tenant with multiple members.
 func lookupUserClaims(ctx context.Context, db *gorm.DB, logger *slog.Logger, userID string) (email, tenantID string, found bool) {
+	memo, _ := ctx.Value(claimsMemoKey{}).(*claimsMemo)
+	if memo != nil {
+		memo.mu.Lock()
+		defer memo.mu.Unlock()
+		if c, ok := memo.rows[userID]; ok {
+			return c.email, c.tenantID, c.found
+		}
+	}
+	email, tenantID, found = queryUserClaims(ctx, db, logger, userID)
+	if memo != nil {
+		memo.rows[userID] = userClaims{email, tenantID, found}
+	}
+	return email, tenantID, found
+}
+
+// claimsMemo shares one tenant_users read between the ID-token and access-token
+// claim callbacks of a single token request.
+type claimsMemo struct {
+	mu   sync.Mutex
+	rows map[string]userClaims
+}
+
+type userClaims struct {
+	email, tenantID string
+	found           bool
+}
+
+type claimsMemoKey struct{}
+
+func withClaimsMemo(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		memo := &claimsMemo{rows: map[string]userClaims{}}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), claimsMemoKey{}, memo)))
+	})
+}
+
+func queryUserClaims(ctx context.Context, db *gorm.DB, logger *slog.Logger, userID string) (email, tenantID string, found bool) {
 	var row struct {
 		Email    string `gorm:"column:email"`
 		TenantID string `gorm:"column:tenant_id"`

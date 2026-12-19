@@ -47,7 +47,7 @@ func (w *Wiring) UserContextBridge() func(http.Handler) http.Handler {
 			if email, ok := claims.Extra["email"].(string); ok && email != "" {
 				ctx = auth.WithEmail(ctx, email)
 			}
-			next.ServeHTTP(rw, r.WithContext(ctx))
+			next.ServeHTTP(rw, r.WithContext(auth.WithRequestMemo(ctx)))
 		})
 	}
 }

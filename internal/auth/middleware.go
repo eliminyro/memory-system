@@ -45,7 +45,7 @@ func APIKeyMiddleware(validator KeyValidator) func(http.Handler) http.Handler {
 			if info.SubjectID != "" {
 				ctx = WithSubject(ctx, Subject{Type: SubjectTypeUser, ID: info.SubjectID})
 			}
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(WithRequestMemo(ctx)))
 		})
 	}
 }

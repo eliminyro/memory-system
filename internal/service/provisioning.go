@@ -198,7 +198,7 @@ func (s *MemoryService) ProvisionPersonalTenant(ctx context.Context, email, disp
 		name := provisionCandidateName(base, domain, attempt)
 		var tenantID string
 		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			txSvc := s.withTx(tx)
+			txSvc := s.withTx(ctx, tx)
 			// Pre-auth provisioning has no authenticated subject; run the admin-gated
 			// lifecycle methods under a local-admin context, exactly like Bootstrap.
 			adminCtx := auth.WithLocalAdmin(ctx)
