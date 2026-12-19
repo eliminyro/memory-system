@@ -73,8 +73,8 @@ func TestUserRoleLifecycle(t *testing.T) {
 
 	// Duplicate email is refused.
 	_, err = svc.GrantTenantUser(ctx, email, tenant.ID, "member")
-	require.ErrorContains(t, err, "duplicate key")
-	require.NotErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorContains(t, err, "a user with this email already exists")
 
 	// member -> admin adds the admin tuple.
 	_, err = svc.UpdateTenantUserRole(ctx, email, "admin")
