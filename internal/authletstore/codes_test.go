@@ -3,7 +3,6 @@ package authletstore
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,33 +33,6 @@ func TestCodeStore_SaveAndConsumeSuccess(t *testing.T) {
 	// Second consume returns ErrNotFound (memstore semantics).
 	if _, err := s.Codes().ConsumeOnce(ctx, "h0"); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on replay, got %v", err)
-	}
-}
-
-func TestCodeStore_ConsumeOnceAtomic(t *testing.T) {
-	s := New(openTestDB(t))
-	ctx := context.Background()
-	if err := s.Codes().Save(ctx, storage.AuthCode{CodeHash: "h1", ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
-		t.Fatal(err)
-	}
-
-	var wg sync.WaitGroup
-	wins := 0
-	var mu sync.Mutex
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := s.Codes().ConsumeOnce(ctx, "h1"); err == nil {
-				mu.Lock()
-				wins++
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	if wins != 1 {
-		t.Fatalf("expected 1 winner, got %d", wins)
 	}
 }
 

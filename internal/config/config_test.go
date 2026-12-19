@@ -8,6 +8,29 @@ import (
 	"github.com/eliminyro/memory-system/internal/models"
 )
 
+// TestMain drops every variable Load reads (plus any MEMORY_* or EMBEDDING_* ones)
+// so a runner's exported settings cannot change the "unset" default rows.
+func TestMain(m *testing.M) {
+	for _, k := range []string{
+		"ADMIN_ALLOWED_EMAILS", "AUTHLET_MASTER_KEY", "AWS_EMBEDDING_MODEL", "AWS_REGION",
+		"CLEANUP_ENABLED", "CLEANUP_INTERVAL_HOURS", "DATABASE_URL", "GCP_EMBEDDING_MODEL",
+		"GCP_LOCATION", "GCP_PROJECT", "IMPORT_MAX_UPLOAD_BYTES", "IMPORT_WORKER_CONCURRENCY",
+		"LOG_LEVEL", "MAX_REQUEST_BYTES", "METRICS_RETENTION_DAYS", "OLLAMA_MODEL", "OLLAMA_URL",
+		"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_EMBEDDING_MODEL", "PUBLIC_BASE_URL",
+		"RATE_LIMIT_BURST", "RATE_LIMIT_RPS", "RATE_LIMIT_TRUSTED_PROXY_DEPTH",
+		"REQUIRE_CONFIG_LISTENER", "RETENTION_SWEEP_ENABLED", "SERVER_ADDR", "SIGNUP_ALLOWED_DOMAINS",
+	} {
+		_ = os.Unsetenv(k)
+	}
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "MEMORY_") || strings.HasPrefix(k, "EMBEDDING_") {
+			_ = os.Unsetenv(k)
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func TestParseTenantDefaults(t *testing.T) {
 	tests := []struct {
 		name    string

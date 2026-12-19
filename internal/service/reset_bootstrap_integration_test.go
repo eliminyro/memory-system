@@ -55,9 +55,10 @@ func TestResetBootstrap(t *testing.T) {
 	require.NotNil(t, memberKey)
 
 	var tenantCountBefore, docCountBefore, keyCountBefore int64
-	require.NoError(t, db.Table("tenants").Count(&tenantCountBefore).Error)
-	require.NoError(t, db.Table("documents").Count(&docCountBefore).Error)
-	require.NoError(t, db.Table("api_keys").Count(&keyCountBefore).Error)
+	mine := []uuid.UUID{adminKey.TenantID, tenant.ID}
+	require.NoError(t, db.Table("tenants").Where("id IN ?", mine).Count(&tenantCountBefore).Error)
+	require.NoError(t, db.Table("documents").Where("tenant_id IN ?", mine).Count(&docCountBefore).Error)
+	require.NoError(t, db.Table("api_keys").Where("tenant_id IN ?", mine).Count(&keyCountBefore).Error)
 
 	require.NoError(t, svc.ResetBootstrap(context.Background()))
 
@@ -74,9 +75,9 @@ func TestResetBootstrap(t *testing.T) {
 	// Every other row is untouched: counts unchanged, and each specific fixture
 	// row (bootstrap tenant, second tenant, document, non-admin key) still exists.
 	var tenantCountAfter, docCountAfter, keyCountAfter int64
-	require.NoError(t, db.Table("tenants").Count(&tenantCountAfter).Error)
-	require.NoError(t, db.Table("documents").Count(&docCountAfter).Error)
-	require.NoError(t, db.Table("api_keys").Count(&keyCountAfter).Error)
+	require.NoError(t, db.Table("tenants").Where("id IN ?", mine).Count(&tenantCountAfter).Error)
+	require.NoError(t, db.Table("documents").Where("tenant_id IN ?", mine).Count(&docCountAfter).Error)
+	require.NoError(t, db.Table("api_keys").Where("tenant_id IN ?", mine).Count(&keyCountAfter).Error)
 	require.Equal(t, tenantCountBefore, tenantCountAfter, "tenant count must be unchanged by reset")
 	require.Equal(t, docCountBefore, docCountAfter, "document count must be unchanged by reset")
 	require.Equal(t, keyCountBefore-1, keyCountAfter, "only the admin key should be removed from api_keys")

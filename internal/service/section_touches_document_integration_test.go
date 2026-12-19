@@ -24,6 +24,14 @@ func docUpdatedAt(t *testing.T, f *authzFixture, id uuid.UUID) time.Time {
 	return d.UpdatedAt
 }
 
+// backdateDocUpdatedAt moves updated_at an hour back so a later write is
+// observably newer without waiting on the clock.
+func backdateDocUpdatedAt(t *testing.T, f *authzFixture, id uuid.UUID) {
+	t.Helper()
+	require.NoError(t, f.db.Model(&models.Document{}).Where("id = ?", id).
+		UpdateColumn("updated_at", time.Now().Add(-time.Hour)).Error)
+}
+
 // docSectionIDs lists a document's sections, so a test can delete one and keep
 // another.
 func docSectionIDs(t *testing.T, f *authzFixture, docID uuid.UUID) []uuid.UUID {
@@ -44,8 +52,8 @@ func TestUpdateSection_AdvancesDocumentUpdatedAt(t *testing.T) {
 	ctx := ctxFor(f.tenantA, f.subjA)
 	doc, sec := f.storeDoc(t, ctx, nil)
 
+	backdateDocUpdatedAt(t, f, doc)
 	before := docUpdatedAt(t, f, doc)
-	time.Sleep(10 * time.Millisecond)
 
 	body := "revised content"
 	_, err := f.svc.UpdateSection(ctx, sec, &body, nil, false, nil)
@@ -62,8 +70,8 @@ func TestUpdateSection_HeadingOnlyEditAdvancesDocumentUpdatedAt(t *testing.T) {
 	ctx := ctxFor(f.tenantA, f.subjA)
 	doc, sec := f.storeDoc(t, ctx, nil)
 
+	backdateDocUpdatedAt(t, f, doc)
 	before := docUpdatedAt(t, f, doc)
-	time.Sleep(10 * time.Millisecond)
 
 	heading := "A Renamed Heading"
 	_, err := f.svc.UpdateSection(ctx, sec, nil, &heading, false, nil)
@@ -88,8 +96,8 @@ func TestDeleteSection_AdvancesDocumentUpdatedAt(t *testing.T) {
 	ids := docSectionIDs(t, f, doc)
 	require.Len(t, ids, 2, "this must be a partial delete, not the last-section case")
 
+	backdateDocUpdatedAt(t, f, doc)
 	before := docUpdatedAt(t, f, doc)
-	time.Sleep(10 * time.Millisecond)
 
 	require.NoError(t, f.svc.DeleteSection(ctx, ids[0], nil))
 
