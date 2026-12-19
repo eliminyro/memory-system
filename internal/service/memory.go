@@ -2618,6 +2618,14 @@ func roleElevatedTuple(tenantID uuid.UUID, role, subjectID string) (authz.Tuple,
 // tenant_users row and seeding membership tuples (+ admin when role==admin,
 // + owner when role==owner). Admin-gated; the lifecycle seam for user grants
 // (no in-band tool writes tuples).
+// createTenantUserErr turns a duplicate email into an input error (400), not a 500.
+func createTenantUserErr(err error) error {
+	if isEmailUniqueViolation(err) {
+		return fmt.Errorf("%w: a user with this email already exists", apperr.ErrInvalidInput)
+	}
+	return fmt.Errorf("create tenant_user: %w", err)
+}
+
 func (s *MemoryService) GrantTenantUser(ctx context.Context, email string, tenantID uuid.UUID, role string) (*models.TenantUser, error) {
 	if err := s.requireAdmin(ctx); err != nil {
 		return nil, err
@@ -2653,7 +2661,7 @@ func (s *MemoryService) GrantTenantUser(ctx context.Context, email string, tenan
 	// nil store disables seeding entirely — so don't double-wrap or change that flow.
 	if s.inTx || s.authz == nil {
 		if err := s.db.WithContext(ctx).Create(tu).Error; err != nil {
-			return nil, fmt.Errorf("create tenant_user: %w", err)
+			return nil, createTenantUserErr(err)
 		}
 		if err := s.seedTuple(ctx, authzseed.TenantMember(tenantID, tu.ID.String())); err != nil {
 			return nil, err
@@ -2692,7 +2700,7 @@ func (s *MemoryService) GrantTenantUser(ctx context.Context, email string, tenan
 			}
 		}
 		if err := tx.Create(tu).Error; err != nil {
-			return fmt.Errorf("create tenant_user: %w", err)
+			return createTenantUserErr(err)
 		}
 		txAuthz := s.withTx(ctx, tx).authz
 		if err := txAuthz.Write(ctx, authzseed.TenantMember(tenantID, tu.ID.String())); err != nil {
