@@ -173,22 +173,17 @@ func Setup(
 	// verified Google email (MemoryUserResolver enforces EmailVerified=true).
 	idTokenClaims := func(ctx context.Context, userID string) (email string, emailVerified bool, name, picture string) {
 		e, _, found := lookupUserClaims(ctx, db, logger, userID)
-		if !found {
+		if !found || e == "" {
 			return "", false, "", ""
 		}
 		return e, true, "", ""
 	}
 
-	// additionalClaims puts the resolved email AND tenant_id in the access
-	// token's custom claims — both read from the SAME tenant_users row (by unique
-	// id, no LIMIT ambiguity). UserContextBridge reads them from jwt.Claims.Extra
-	// into auth.WithEmail / auth.WithTenantID, so the JWT path needs no DB read.
-	additionalClaims := func(ctx context.Context, userID, _, _ string) map[string]any {
-		email, tenantID, found := lookupUserClaims(ctx, db, logger, userID)
-		if !found {
-			return nil
-		}
-		return map[string]any{"email": email, "tenant_id": tenantID}
+	// additionalClaims puts tenant_id (and email when set) from the user's
+	// tenant_users row in the access token. Without a tenant it refuses, so the
+	// token endpoint answers 500 instead of minting a token every request rejects.
+	additionalClaims := func(ctx context.Context, userID, _, _ string) (map[string]any, error) {
+		return accessTokenClaims(ctx, db, logger, userID)
 	}
 
 	// Construct the resolver as a local so it can be exposed on Wiring; the
@@ -196,15 +191,15 @@ func Setup(
 	resolver := &MemoryUserResolver{DB: db, Logger: logger}
 
 	server, err := as.New(as.Config{
-		Issuer:              urls.issuer,
-		PathPrefix:          PathPrefix,
-		Upstream:            upstream,
-		UserResolver:        resolver,
-		Storage:             store,
-		KeyManager:          mgr,
-		AdditionalClaimsCtx: additionalClaims,
-		IDTokenClaimsCtx:    idTokenClaims,
-		Logger:              logger,
+		Issuer:                 urls.issuer,
+		PathPrefix:             PathPrefix,
+		Upstream:               upstream,
+		UserResolver:           resolver,
+		Storage:                store,
+		KeyManager:             mgr,
+		AdditionalClaimsErrCtx: additionalClaims,
+		IDTokenClaimsCtx:       idTokenClaims,
+		Logger:                 logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("as.New: %w", err)
@@ -231,9 +226,26 @@ func Setup(
 	}, nil
 }
 
+// accessTokenClaims builds the access token's custom claims for userID, or
+// errNoTenantClaim when the user has no resolvable tenant.
+func accessTokenClaims(ctx context.Context, db *gorm.DB, logger *slog.Logger, userID string) (map[string]any, error) {
+	email, tenantID, found := lookupUserClaims(ctx, db, logger, userID)
+	if !found {
+		return nil, errNoTenantClaim
+	}
+	claims := map[string]any{"tenant_id": tenantID}
+	if email != "" {
+		claims["email"] = email
+	}
+	return claims, nil
+}
+
+// errNoTenantClaim refuses a token whose user has no resolvable tenant.
+var errNoTenantClaim = errors.New("no tenant for token subject")
+
 // lookupUserClaims returns the email and tenant_id for the tenant_users row
 // keyed by its unique id (the JWT `sub`). found is false when no row matches or
-// on any DB error (logged at warn); callers map that to a missing claim. Keying
+// on any DB error (logged at warn); an empty email still counts as found. Keying
 // on the unique id — never `tenant_id` with LIMIT 1 — is what makes the claim
 // unambiguous in a shared tenant with multiple members.
 func lookupUserClaims(ctx context.Context, db *gorm.DB, logger *slog.Logger, userID string) (email, tenantID string, found bool) {
@@ -288,7 +300,7 @@ func queryUserClaims(ctx context.Context, db *gorm.DB, logger *slog.Logger, user
 			"id", userID, "err", err)
 		return "", "", false
 	}
-	if row.Email == "" {
+	if row.TenantID == "" {
 		return "", "", false
 	}
 	return row.Email, row.TenantID, true
