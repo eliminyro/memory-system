@@ -3,6 +3,7 @@
 package service_test
 
 import (
+	"github.com/pgvector/pgvector-go"
 	"sync/atomic"
 	"testing"
 
@@ -86,7 +87,7 @@ func (f *perRequestFixture) doc(t *testing.T) uuid.UUID {
 	t.Helper()
 	d := &models.Document{ID: uuid.New(), TenantID: f.tenantID, Category: "learnings", Slug: "d-" + uuid.NewString(), Title: "d", DocType: "learning"}
 	require.NoError(t, f.db.Create(d).Error)
-	require.NoError(t, f.db.Create(&models.Section{DocumentID: d.ID, Ordinal: 0, Heading: strRef("h"), Content: "c"}).Error)
+	require.NoError(t, f.db.Create(&models.Section{DocumentID: d.ID, Ordinal: 0, Heading: strRef("h"), Content: "c", Embedding: pgvector.NewVector(make([]float32, fakeDim))}).Error)
 	require.NoError(t, f.store.Write(t.Context(), authzseed.DocumentTenantEdge(d.ID, f.tenantID)))
 	return d.ID
 }
