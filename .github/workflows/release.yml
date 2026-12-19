@@ -50,10 +50,9 @@ jobs:
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Harvest human-readable notes from the PRs merged since the previous tag
-      # (design D1/D2). Local-only: no tag, no push, nothing outward — so it runs
-      # BEFORE the approval gate. Non-fatal: on failure/empty, NOTES.md is absent
-      # and GoReleaser's grouped changelog is used (D5). Automatic GITHUB_TOKEN only.
+      # Harvest human-readable notes from the PRs merged since the previous tag.
+      # Non-fatal: on failure or empty, NOTES.md is absent and GoReleaser's grouped
+      # changelog is used. Automatic GITHUB_TOKEN only.
       - name: Harvest release notes from merged PRs
         id: notes
         if: steps.version.outputs.should_release == 'true'
@@ -81,22 +80,8 @@ jobs:
             echo "::notice::no harvested notes; GoReleaser grouped-commit changelog fallback in effect"
           fi
 
-      # Approval gate BEFORE anything outward (design D7): on ❌/timeout/unreachable
-      # NOTHING ships. Telegram approve-to-publish, or a GitHub-draft fork fallback.
-      - name: Approval gate (Telegram, or GitHub-draft fallback)
-        id: gate
-        if: steps.version.outputs.should_release == 'true'
-        uses: ./.github/actions/release-gate
-        with:
-          bot_token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          chat_id: ${{ secrets.TELEGRAM_CHAT_ID }}
-          tag: ${{ steps.version.outputs.next }}
-          repo: ${{ github.repository }}
-
-      # Everything below is gated on the approval (proceed==true). On abort every
-      # step skips, so NOTHING is left half-shipped.
       - name: Create and push tag
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true'
+        if: steps.version.outputs.should_release == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -104,7 +89,7 @@ jobs:
           git push origin "${{ steps.version.outputs.next }}"
 
       - name: Log in to GHCR
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true'
+        if: steps.version.outputs.should_release == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
@@ -116,7 +101,7 @@ jobs:
       # them still releases to GHCR.
       - name: Compose image tags
         id: img
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true'
+        if: steps.version.outputs.should_release == 'true'
         env:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.next }}
@@ -145,11 +130,11 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Buildx
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true'
+        if: steps.version.outputs.should_release == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build and push multi-arch image
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true'
+        if: steps.version.outputs.should_release == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -170,7 +155,7 @@ jobs:
       # amd64-only (it only ever runs on the cluster); same code as this release.
       - name: Compose bench image tags
         id: benchimg
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true' && github.repository == 'eliminyro/memory-system'
+        if: steps.version.outputs.should_release == 'true' && github.repository == 'eliminyro/memory-system'
         env:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.next }}
@@ -188,7 +173,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Build and push bench image
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true' && github.repository == 'eliminyro/memory-system'
+        if: steps.version.outputs.should_release == 'true' && github.repository == 'eliminyro/memory-system'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -208,16 +193,14 @@ jobs:
       # goreleaser-action installs goreleaser but not syft, which the .goreleaser
       # sboms config shells out to.
       - name: Install syft (goreleaser SBOM)
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true'
+        if: steps.version.outputs.should_release == 'true'
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
-      # GoReleaser always creates a DRAFT (release.draft: true). --release-notes is
-      # passed only when NOTES.md was harvested; otherwise GoReleaser's own grouped
-      # changelog is used (D5). The draft is flipped to published by the next step
-      # only when the gate approved it — so on the fork fallback (decision=draft)
-      # it stays a draft for manual publishing.
+      # GoReleaser creates a DRAFT (release.draft: true); the next step publishes it.
+      # --release-notes is passed only when NOTES.md was harvested; otherwise
+      # GoReleaser's own grouped changelog is used.
       - name: Run goreleaser (binaries + draft GitHub Release)
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.proceed == 'true'
+        if: steps.version.outputs.should_release == 'true'
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           version: "~> v2"
@@ -225,38 +208,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Publish the draft — ONLY when the Telegram gate approved (decision=publish).
-      # This is what makes the image/changelog/release atomic: they all live on the
-      # approved path. Fork fallback (decision=draft) skips this and leaves a draft.
-      - name: Publish the approved release
+      # GoReleaser creates a draft; publishing it here keeps the image, changelog and
+      # release together on the same run.
+      - name: Publish the release
         id: publish
-        if: steps.version.outputs.should_release == 'true' && steps.gate.outputs.decision == 'publish'
+        if: steps.version.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
           TAG: ${{ steps.version.outputs.next }}
           REPO: ${{ github.repository }}
-          SERVER_URL: ${{ github.server_url }}
-          MSG_ID: ${{ steps.gate.outputs.msg_id }}
-        run: |
-          set +e
-          gh release edit "${TAG}" --repo "${REPO}" --draft=false
-          rc=$?
-          url="${SERVER_URL}/${REPO}/releases/tag/${TAG}"
-          if [ "$rc" -ne 0 ]; then
-            echo "::warning::gh release edit failed; the release remains a draft ($url)"
-          fi
-          if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ] && [ -n "${MSG_ID:-}" ]; then
-            api="https://api.telegram.org/bot${TG_TOKEN}"
-            if [ "$rc" -eq 0 ]; then
-              msg="Published ✅ ${REPO} ${TAG} — ${url}"
-            else
-              msg="Publish failed ⚠️ ${REPO} ${TAG} — finish on GitHub: ${url}"
-            fi
-            curl -sS -X POST "${api}/editMessageText" \
-              --data-urlencode "chat_id=${TG_CHAT}" \
-              --data-urlencode "message_id=${MSG_ID}" \
-              --data-urlencode "text=${msg}" >/dev/null 2>&1
-          fi
-          exit 0
+        run: gh release edit "${TAG}" --repo "${REPO}" --draft=false
