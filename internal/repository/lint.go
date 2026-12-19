@@ -105,6 +105,10 @@ func (r *LintRepository) runBoundedScan(ctx context.Context, dest any, sql strin
 		if err := tx.Exec(fmt.Sprintf("SET LOCAL hnsw.ef_search = %d", dupScanEfSearch)).Error; err != nil {
 			return err
 		}
+		// JIT compiles this query from scratch on every run, which costs more than it saves.
+		if err := tx.Exec("SET LOCAL jit = off").Error; err != nil {
+			return err
+		}
 		return tx.Raw(sql, args...).Scan(dest).Error
 	})
 }

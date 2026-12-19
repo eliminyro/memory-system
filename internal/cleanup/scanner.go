@@ -50,6 +50,9 @@ type PolicySource interface {
 	All() map[string]models.EffectivePolicy
 }
 
+// firstScanDelay is how long after Start the first sweep runs.
+const firstScanDelay = 5 * time.Minute
+
 // Scanner runs the near-duplicate scan and keeps cleanup_queue populated.
 type Scanner struct {
 	lint      *repository.LintRepository
@@ -315,7 +318,13 @@ func (s *Scanner) Start(ctx context.Context) {
 			}
 			s.runAndLog(ctx)
 		}
-		// migrations already ran synchronously, so the first sweep needs no delay
+		// The first sweep waits until server startup has settled: run at once it
+		// competes with startup for database CPU and timed out on large tenants.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(firstScanDelay):
+		}
 		periodic.Run(ctx, s.interval, s.changed, tick)
 	}()
 }
