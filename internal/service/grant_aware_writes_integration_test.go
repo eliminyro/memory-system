@@ -88,7 +88,7 @@ func TestGrantAwareMergeStaysAdminOnly(t *testing.T) {
 	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantMember(models.BootstrapTenantID, f.subjA)))
 	memberCtx := ctxFor(f.tenantA, f.subjA)
 
-	_, err := f.svc.MergeDocuments(memberCtx, f.docC, f.docC2, nil, &models.BootstrapTenantID)
+	_, err := f.svc.MergeDocuments(memberCtx, f.docC, f.docC2, []uuid.UUID{f.secC}, &models.BootstrapTenantID)
 	require.ErrorIs(t, err, apperr.ErrForbidden, "member merge override still refused (out of scope)")
 }
 

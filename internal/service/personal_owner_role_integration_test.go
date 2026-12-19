@@ -135,7 +135,7 @@ func TestOwnerSelfServiceAPIKey(t *testing.T) {
 	require.False(t, svc.IsAdmin(ctxFor(personal.ID, *key2.SubjectID)), "owner-minted key is not a system admin even when svc:<tenant> is")
 
 	// Owner may NOT pin a key to an explicit foreign subject.
-	foreign := authz.ServicePrincipalID(uuid.NewString())
+	foreign := "user-" + uuid.NewString()
 	_, _, err = svc.CreateAPIKey(ownerCtx, personal.ID, "pin", &foreign, nil)
 	require.ErrorIs(t, err, apperr.ErrForbidden, "a non-system-admin owner may not pin a foreign subject")
 

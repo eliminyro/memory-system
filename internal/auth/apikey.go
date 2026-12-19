@@ -86,7 +86,10 @@ func (v *APIKeyValidator) ValidateKey(ctx context.Context, key string) (KeyInfo,
 	if err := v.db.WithContext(ctx).
 		Where("key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())", hash).
 		First(&ak).Error; err != nil {
-		return KeyInfo{}, fmt.Errorf("invalid or revoked API key")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return KeyInfo{}, ErrInvalidKey
+		}
+		return KeyInfo{}, fmt.Errorf("look up API key: %w", err)
 	}
 	// Best-effort last-used stamp for the admin listing — never fail auth on it.
 	// Throttled to at most ~once/minute via a staleness predicate: without it,

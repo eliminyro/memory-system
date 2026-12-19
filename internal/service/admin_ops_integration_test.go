@@ -151,7 +151,7 @@ func TestAdminOpsFailClosedWithoutAdmin(t *testing.T) {
 func TestLookupFailuresAreNotReportedAsNotFound(t *testing.T) {
 	db := openServicePG(t)
 	svc := newAdminTestSvc(db, authz.NewPostgresStore(db))
-	canceled, cancel := context.WithCancel(auth.WithLocalAdmin(context.Background()))
+	canceled, cancel := context.WithCancel(auth.WithTenantID(auth.WithLocalAdmin(context.Background()), models.BootstrapTenantID))
 	cancel()
 
 	_, err := svc.UpdateTenantUserRole(canceled, "nobody@example.com", models.TenantUserRoleAdmin)
