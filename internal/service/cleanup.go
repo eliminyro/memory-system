@@ -11,6 +11,7 @@ import (
 	"github.com/eliminyro/memory-system/internal/authz"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/paging"
 	"github.com/eliminyro/memory-system/internal/repository"
 )
 
@@ -24,6 +25,7 @@ func (s *MemoryService) GetCleanupQueue(ctx context.Context, limit int, includeR
 	if s.cleanup == nil {
 		return nil, fmt.Errorf("%w: cleanup queue not wired", apperr.ErrInvalidInput)
 	}
+	limit = paging.Clamp(limit, paging.DefaultList)
 	if includeResolved {
 		return s.cleanup.ListAll(ctx, tid, limit)
 	}

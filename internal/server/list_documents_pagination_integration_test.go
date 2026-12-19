@@ -12,18 +12,18 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eliminyro/memory-system/internal/models"
-	"github.com/eliminyro/memory-system/internal/service"
+	"github.com/eliminyro/memory-system/internal/paging"
 )
 
 // TestAPIListDocuments_Pagination proves GET /api/documents parses limit/offset,
-// applies the default page when absent/non-positive, clamps to MaxListLimit, and
+// applies the default page when absent/non-positive, clamps to paging.Max, and
 // floors a negative offset — while the body stays a bare document array (D3).
 func TestAPIListDocuments_Pagination(t *testing.T) {
 	f := newAPIFixture(t)
 	db := openAPIPG(t) // same TEST_DATABASE_URL — seeds rows the handler reads
 
 	category := "bulk-" + uuid.NewString()[:8]
-	const total = service.MaxListLimit + 5 // straddles the clamp
+	const total = paging.Max + 5 // straddles the clamp
 	docs := make([]models.Document, total)
 	for i := range docs {
 		docs[i] = models.Document{
@@ -54,16 +54,16 @@ func TestAPIListDocuments_Pagination(t *testing.T) {
 
 	base := "/documents?category=" + category
 	// Absent limit -> default page size.
-	if n := len(get(base)); n != service.DefaultListLimit {
-		t.Errorf("absent limit returned %d docs, want default %d", n, service.DefaultListLimit)
+	if n := len(get(base)); n != paging.DefaultList {
+		t.Errorf("absent limit returned %d docs, want default %d", n, paging.DefaultList)
 	}
 	// Non-positive limit -> default (the HTTP path always paginates).
-	if n := len(get(base + "&limit=0")); n != service.DefaultListLimit {
-		t.Errorf("limit=0 returned %d docs, want default %d", n, service.DefaultListLimit)
+	if n := len(get(base + "&limit=0")); n != paging.DefaultList {
+		t.Errorf("limit=0 returned %d docs, want default %d", n, paging.DefaultList)
 	}
 	// Over-max limit -> clamped to the maximum, not the unbounded request.
-	if n := len(get(base + "&limit=100000")); n != service.MaxListLimit {
-		t.Errorf("oversized limit returned %d docs, want clamp %d", n, service.MaxListLimit)
+	if n := len(get(base + "&limit=100000")); n != paging.Max {
+		t.Errorf("oversized limit returned %d docs, want clamp %d", n, paging.Max)
 	}
 	// Negative offset -> floored at 0 (returns the first page).
 	if n := len(get(base + "&limit=5&offset=-3")); n != 5 {

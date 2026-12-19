@@ -98,8 +98,9 @@ jobs:
       - name: Integration tests
         run: go test -tags=integration -p 1 ./...
 
+      # Built once; the boot smoke below runs this binary.
       - name: Build
-        run: go build ./...
+        run: go build -o "$RUNNER_TEMP/memory-mcp" ./cmd/server
 
       # Boot smoke: the server must start on the API-key path (fake embedder, no
       # OAuth) and answer /mcp with a 401 JSON challenge. Uses a dedicated
@@ -108,10 +109,9 @@ jobs:
         run: |
           set -euo pipefail
           PGPASSWORD=memory psql -h localhost -U memory -d memory -c 'CREATE DATABASE smoke;'
-          go build -o /tmp/memory-mcp ./cmd/server
           DATABASE_URL='postgres://memory:memory@localhost:5432/smoke?sslmode=disable' \
           EMBEDDING_PROVIDER=fake EMBEDDING_DIMENSIONS=768 SERVER_ADDR=:8080 \
-            /tmp/memory-mcp &
+            "$RUNNER_TEMP/memory-mcp" &
           SERVER_PID=$!
           for _ in $(seq 1 30); do
             curl -fsS http://localhost:8080/~/health >/dev/null 2>&1 && break

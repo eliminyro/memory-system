@@ -1,9 +1,16 @@
 package middleware
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/eliminyro/memory-system/internal/auth"
 )
 
 // AccessLog seeds a request id into context, exposes it via RequestIDFromContext,
@@ -61,5 +68,56 @@ func TestStatusRecorder_DefaultsToOKOnWrite(t *testing.T) {
 	}
 	if rec.status != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.status)
+	}
+}
+
+// Auth derives a new context for the inner handler; the access line, written by
+// the outer middleware, must still carry the tenant and subject it resolved.
+func TestAccessLog_RecordsTenantAndSubjectSetByInnerAuth(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	tid := uuid.New()
+	h := AccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := auth.WithTenantID(r.Context(), tid)
+		_ = auth.WithSubject(ctx, auth.Subject{Type: auth.SubjectTypeUser, ID: "user-1"})
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer super-secret")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	var line map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+		t.Fatalf("log line: %v (%q)", err, buf.String())
+	}
+	if line["tenant_id"] != tid.String() || line["subject"] != "user-1" {
+		t.Fatalf("tenant_id/subject = %v/%v, want %s/user-1", line["tenant_id"], line["subject"], tid)
+	}
+	if bytes.Contains(buf.Bytes(), []byte("super-secret")) {
+		t.Fatal("access line leaked the bearer token")
+	}
+}
+
+func TestAccessLog_UnauthenticatedOmitsIdentity(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	h := AccessLog(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/mcp", nil))
+
+	var line map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := line["tenant_id"]; ok {
+		t.Fatal("tenant_id logged for an unauthenticated request")
+	}
+	if _, ok := line["subject"]; ok {
+		t.Fatal("subject logged for an unauthenticated request")
 	}
 }

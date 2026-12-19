@@ -5,14 +5,57 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 )
 
 type contextKey struct{}
 
+// IdentityHolder is a mutable slot the access log puts in the request context
+// before auth runs. Auth middleware derive new contexts for the inner handler,
+// so the outer log line cannot see their values; the first WithTenantID and
+// WithSubject on the request also record here. It carries ids only, never
+// credentials.
+type IdentityHolder struct {
+	mu       sync.Mutex
+	tenantID uuid.UUID
+	subject  string
+}
+
+// Identity returns the tenant id and subject id recorded so far.
+func (h *IdentityHolder) Identity() (uuid.UUID, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.tenantID, h.subject
+}
+
+type identityHolderKey struct{}
+
+// WithIdentityHolder returns a context carrying a fresh holder, and the holder.
+func WithIdentityHolder(ctx context.Context) (context.Context, *IdentityHolder) {
+	h := &IdentityHolder{}
+	return context.WithValue(ctx, identityHolderKey{}, h), h
+}
+
+func recordIdentity(ctx context.Context, tenantID uuid.UUID, subject string) {
+	h, _ := ctx.Value(identityHolderKey{}).(*IdentityHolder)
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if tenantID != uuid.Nil && h.tenantID == uuid.Nil {
+		h.tenantID = tenantID
+	}
+	if subject != "" && h.subject == "" {
+		h.subject = subject
+	}
+}
+
 // WithTenantID returns a new context with the given tenant ID.
 func WithTenantID(ctx context.Context, id uuid.UUID) context.Context {
+	recordIdentity(ctx, id, "")
 	return context.WithValue(ctx, contextKey{}, id)
 }
 
@@ -55,6 +98,7 @@ type subjectContextKey struct{}
 // WithSubject returns a new context carrying the resolved authorization
 // subject.
 func WithSubject(ctx context.Context, s Subject) context.Context {
+	recordIdentity(ctx, uuid.Nil, s.ID)
 	return context.WithValue(ctx, subjectContextKey{}, s)
 }
 

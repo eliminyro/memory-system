@@ -203,7 +203,7 @@ func main() {
 	applyLogLevel(logLevel, cfg.LogLevel)
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})))
 
-	db, err := database.Connect(cfg.DatabaseURL)
+	db, err := database.Connect(cfg.DatabaseURL, database.WithMaxOpenConns(cfg.DBMaxOpenConns))
 	if err != nil {
 		slog.Error("failed to connect to database", "error", err)
 		os.Exit(1)
@@ -266,13 +266,9 @@ func main() {
 	authzEngine := authz.NewEngine(authzStore)
 
 	// Services
-	memorySvc := service.NewMemoryService(db, docRepo, sectionRepo, embedder, tenantRepo, keyRepo, lintRepo, policyStore, overrideRepo, cleanupRepo, instanceConfigRepo, mutationHistoryRepo, authzStore, service.WithMMRLambda(cfg.MMRLambda), service.WithSnippetChars(cfg.SnippetChars), service.WithCandidatePool(cfg.CandidatePool), service.WithFallbackThreshold(cfg.FallbackThreshold), service.WithEdgeRepository(edgeRepo), service.WithGlobalConfig(globalCfg), service.WithMetricEventRepository(metricEventRepo))
+	memorySvc := service.NewMemoryService(db, docRepo, sectionRepo, embedder, tenantRepo, keyRepo, lintRepo, policyStore, overrideRepo, cleanupRepo, instanceConfigRepo, mutationHistoryRepo, authzStore, service.WithEdgeRepository(edgeRepo), service.WithGlobalConfig(globalCfg), service.WithMetricEventRepository(metricEventRepo))
 	// Admin-email seeding (design D4) is only meaningful when OAuth logins resolve.
 	memorySvc.OAuthConfigured = cfg.AuthletEnabled()
-	// Toggle defaults stamped onto every tenant created through the service.
-	memorySvc.TenantDefaults = cfg.TenantDefaults
-	// Global default self-service policy; per-tenant overrides resolve against it.
-	memorySvc.SelfServicePolicyDefault = cfg.SelfServicePolicy
 
 	// Async document-import worker (design D7): wakes on NOTIFY when a job is queued,
 	// with a long fallback poll, and honours IMPORT_WORKER_CONCURRENCY.
@@ -435,6 +431,7 @@ func main() {
 			cfg.GoogleClientID,
 			cfg.GoogleClientSecret,
 			cfg.PublicBaseURL,
+			cfg.AuthletMasterKey,
 			slog.Default(),
 		)
 		if err != nil {
@@ -458,7 +455,7 @@ func main() {
 		// Loud operator safety net: an empty allow-list means ANY verified
 		// identity can self-provision. A garbled restrictive value also
 		// normalizes to empty, so warn rather than fail closed here.
-		if len(cfg.SignupAllowedDomains) == 0 {
+		if config.SignupIsPublic(globalCfg.SignupDomains()) {
 			slog.Warn("self-serve signup is PUBLIC: any verified OAuth identity can provision a tenant — set SIGNUP_ALLOWED_DOMAINS to restrict",
 				"event", "signup.public")
 		}

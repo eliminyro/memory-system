@@ -27,6 +27,7 @@ import (
 	"github.com/eliminyro/memory-system/internal/authzseed"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/paging"
 	"github.com/eliminyro/memory-system/internal/panicguard"
 	"github.com/eliminyro/memory-system/internal/repository"
 	"github.com/eliminyro/memory-system/internal/staleness"
@@ -480,23 +481,45 @@ func (s *MemoryService) subjectTuples(ctx context.Context, subj auth.Subject) ([
 	return tuples, nil
 }
 
-// resolveTenant resolves the effective tenant ID. A tenant_id override is
-// admin-gated (only system:memory#admin may target another tenant).
-func (s *MemoryService) resolveTenant(ctx context.Context, overrideID *uuid.UUID) (uuid.UUID, error) {
+// homeTenantID returns the caller's own tenant from the context, or an
+// invalid-input error when auth attached none.
+func homeTenantID(ctx context.Context) (uuid.UUID, error) {
 	tid := auth.TenantIDFromContext(ctx)
 	if tid == uuid.Nil {
 		return uuid.Nil, fmt.Errorf("%w: missing tenant ID in context", apperr.ErrInvalidInput)
 	}
+	return tid, nil
+}
+
+// resolveTarget is the shared core of the single-tenant resolvers: no override
+// means the caller's home tenant; an override must pass allow and name an
+// existing tenant.
+func (s *MemoryService) resolveTarget(ctx context.Context, overrideID *uuid.UUID, allow func() error) (uuid.UUID, error) {
+	tid, err := homeTenantID(ctx)
+	if err != nil {
+		return uuid.Nil, err
+	}
 	if overrideID == nil {
 		return tid, nil
 	}
-	if !s.isAdmin(ctx) {
-		return uuid.Nil, fmt.Errorf("%w: tenant_id override requires admin privileges", apperr.ErrForbidden)
+	if err := allow(); err != nil {
+		return uuid.Nil, err
 	}
 	if _, err := s.tenants.GetByID(ctx, *overrideID); err != nil {
 		return uuid.Nil, err
 	}
 	return *overrideID, nil
+}
+
+// resolveTenant resolves the effective tenant ID. A tenant_id override is
+// admin-gated (only system:memory#admin may target another tenant).
+func (s *MemoryService) resolveTenant(ctx context.Context, overrideID *uuid.UUID) (uuid.UUID, error) {
+	return s.resolveTarget(ctx, overrideID, func() error {
+		if !s.isAdmin(ctx) {
+			return fmt.Errorf("%w: tenant_id override requires admin privileges", apperr.ErrForbidden)
+		}
+		return nil
+	})
 }
 
 // resolveWriteScope mirrors resolveTenant but admits a tenant_id override for a
@@ -505,20 +528,12 @@ func (s *MemoryService) resolveTenant(ctx context.Context, overrideID *uuid.UUID
 // document's owning tenant after the lookup, so an unknown or unreadable id stays
 // "not found". Fails closed via authorize.
 func (s *MemoryService) resolveWriteScope(ctx context.Context, overrideID *uuid.UUID, floor string) (uuid.UUID, error) {
-	tid := auth.TenantIDFromContext(ctx)
-	if tid == uuid.Nil {
-		return uuid.Nil, fmt.Errorf("%w: missing tenant ID in context", apperr.ErrInvalidInput)
-	}
-	if overrideID == nil {
-		return tid, nil
-	}
-	if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeTenant, overrideID.String(), floor) {
-		return uuid.Nil, s.denyTenant(ctx, *overrideID, fmt.Sprintf("write access required on tenant %s", overrideID))
-	}
-	if _, err := s.tenants.GetByID(ctx, *overrideID); err != nil {
-		return uuid.Nil, err
-	}
-	return *overrideID, nil
+	return s.resolveTarget(ctx, overrideID, func() error {
+		if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeTenant, overrideID.String(), floor) {
+			return s.denyTenant(ctx, *overrideID, fmt.Sprintf("write access required on tenant %s", overrideID))
+		}
+		return nil
+	})
 }
 
 // IsAdmin exposes the admin gate for the admin HTTP middleware (which decides
@@ -646,9 +661,9 @@ func (s *MemoryService) effectiveSnippetChars() int {
 // the viewer relation, and is used by the READ path only; writes keep
 // resolveTenant (single tenant, admin-only override).
 func (s *MemoryService) readableTenants(ctx context.Context) ([]uuid.UUID, error) {
-	home := auth.TenantIDFromContext(ctx)
-	if home == uuid.Nil {
-		return nil, fmt.Errorf("%w: missing tenant ID in context", apperr.ErrInvalidInput)
+	home, err := homeTenantID(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	seen := make(map[uuid.UUID]struct{}, 4)
@@ -712,9 +727,9 @@ func (s *MemoryService) readScope(ctx context.Context, overrideID *uuid.UUID) ([
 	if overrideID == nil {
 		return s.readableTenants(ctx)
 	}
-	home := auth.TenantIDFromContext(ctx)
-	if home == uuid.Nil {
-		return nil, fmt.Errorf("%w: missing tenant ID in context", apperr.ErrInvalidInput)
+	home, err := homeTenantID(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if *overrideID == home || *overrideID == models.BootstrapTenantID {
 		return []uuid.UUID{*overrideID}, nil
@@ -912,19 +927,8 @@ func (s *MemoryService) tenantLabel(ctx context.Context, id uuid.UUID) (name, ty
 	return t.Name, t.Type
 }
 
-// Search input bounds shared by every read surface (MCP search_memory and the
-// HTTP GET /api/search handler) so the clamp/reject limits live in one place.
-const (
-	// MaxSearchLimit caps the number of search results a caller may request.
-	MaxSearchLimit = 100
-	// MaxQueryLen caps the length of a search query string.
-	MaxQueryLen = 10_000
-	// DefaultListLimit is the document-list page size GET /api/documents applies
-	// when limit is absent or non-positive.
-	DefaultListLimit = 50
-	// MaxListLimit caps the document-list page size a caller may request.
-	MaxListLimit = 200
-)
+// MaxQueryLen caps the length of a search query string, on every read surface.
+const MaxQueryLen = 10_000
 
 // Search performs hybrid semantic + keyword search, applying staleness filter.
 // When forceRead is true, Reason is required and the override is audited.
@@ -945,6 +949,7 @@ func (s *MemoryService) Search(ctx context.Context, query string, category, subc
 	if err != nil {
 		return nil, err
 	}
+	limit = paging.Clamp(limit, paging.DefaultSearch)
 	embedding, err := s.embedder.Embed(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("embed query: %w", err)
@@ -998,10 +1003,7 @@ func (s *MemoryService) Search(ctx context.Context, query string, category, subc
 // the hot results, capped at Limit. Skipped when it can add nothing.
 func (s *MemoryService) appendDormant(ctx context.Context, params repository.SearchParams, hot []repository.SearchResult) []repository.SearchResult {
 	threshold := s.effectiveFallbackThreshold()
-	limit := params.Limit
-	if limit <= 0 {
-		limit = 10
-	}
+	limit := paging.Clamp(params.Limit, paging.DefaultSearch)
 	if threshold <= 0 || len(hot) >= threshold || len(hot) >= limit {
 		return hot
 	}
@@ -1142,53 +1144,26 @@ func NewSearchResponse(results []repository.SearchResult) SearchResponse {
 // GetDocument fetches a document with all sections by path, applying the
 // staleness filter. forceRead + reason override it and audit to override_log.
 func (s *MemoryService) GetDocument(ctx context.Context, category string, subcategory *string, slug string, forceRead bool, reason string, overrideID *uuid.UUID) (*DocumentView, error) {
-	if forceRead && strings.TrimSpace(reason) == "" {
-		return nil, fmt.Errorf("%w: reason is required when force_read=true", apperr.ErrInvalidInput)
-	}
-	scope, err := s.readScope(ctx, overrideID)
-	if err != nil {
-		return nil, err
-	}
-	if len(scope) == 0 {
-		return nil, fmt.Errorf("%w: document %s/%s", apperr.ErrNotFound, category, slug)
-	}
-	guest, err := s.guestDocIDs(ctx, overrideID)
-	if err != nil {
-		return nil, err
-	}
-	doc, err := s.docs.GetByPath(ctx, scope, auth.TenantIDFromContext(ctx), category, subcategory, slug, guest...)
-	if err != nil {
-		return nil, err
-	}
-	// Labeling uses the doc's OWNING tenant, not the caller's home.
-	name, typ := s.tenantLabel(ctx, doc.TenantID)
-	view, err := buildDocumentView(s.thresholds, doc)
-	if err != nil {
-		return nil, err
-	}
-	view.TenantName, view.TenantType = name, typ
-	if forceRead {
-		docID := doc.ID
-		s.logOverride(ctx, repository.OverrideEvent{
-			TenantID:     doc.TenantID,
-			Tool:         models.OverrideToolGetDocument,
-			TargetID:     &docID,
-			OverrideType: models.OverrideTypeForceRead,
-			Reason:       reason,
+	return s.readDocumentView(ctx, fmt.Sprintf("document %s/%s", category, slug), forceRead, reason, overrideID,
+		func(scope []uuid.UUID, guest []uuid.UUID) (*models.Document, error) {
+			return s.docs.GetByPath(ctx, scope, auth.TenantIDFromContext(ctx), category, subcategory, slug, guest...)
 		})
-	}
-	s.attachEdges(ctx, &view, doc.ID, scope)
-	// Siblings live in the owning tenant: skip for guest docs outside the caller's scope.
-	if slices.Contains(scope, doc.TenantID) {
-		s.attachExpiringSoon(ctx, &view, doc)
-	}
-	return &view, nil
 }
 
 // GetDocumentByID mirrors GetDocument (staleness filter + force_read audit) but
 // addresses by UUID. Needed to reach a shadow doc that shares a path with another
 // (e.g. cleanup_queue doc_a_id/doc_b_id), which path-keyed GetDocument can't disambiguate.
 func (s *MemoryService) GetDocumentByID(ctx context.Context, id uuid.UUID, forceRead bool, reason string, overrideID *uuid.UUID) (*DocumentView, error) {
+	return s.readDocumentView(ctx, fmt.Sprintf("document %s", id), forceRead, reason, overrideID,
+		func(scope []uuid.UUID, guest []uuid.UUID) (*models.Document, error) {
+			return s.docs.GetByID(ctx, scope, id, guest...)
+		})
+}
+
+// readDocumentView is the shared read path of GetDocument and GetDocumentByID:
+// scope + guest resolution, view build, force_read audit, edges and expiry hint.
+// notFound names the target in the empty-scope error; fetch does the lookup.
+func (s *MemoryService) readDocumentView(ctx context.Context, notFound string, forceRead bool, reason string, overrideID *uuid.UUID, fetch func(scope, guest []uuid.UUID) (*models.Document, error)) (*DocumentView, error) {
 	if forceRead && strings.TrimSpace(reason) == "" {
 		return nil, fmt.Errorf("%w: reason is required when force_read=true", apperr.ErrInvalidInput)
 	}
@@ -1197,13 +1172,13 @@ func (s *MemoryService) GetDocumentByID(ctx context.Context, id uuid.UUID, force
 		return nil, err
 	}
 	if len(scope) == 0 {
-		return nil, fmt.Errorf("%w: document %s", apperr.ErrNotFound, id)
+		return nil, fmt.Errorf("%w: %s", apperr.ErrNotFound, notFound)
 	}
 	guest, err := s.guestDocIDs(ctx, overrideID)
 	if err != nil {
 		return nil, err
 	}
-	doc, err := s.docs.GetByID(ctx, scope, id, guest...)
+	doc, err := fetch(scope, guest)
 	if err != nil {
 		return nil, err
 	}
@@ -1967,11 +1942,19 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 	}
 	recordHistory := s.historyEnabledFor(ctx, pre.TenantID)
 
+	return s.deleteDocumentTx(ctx, pre, recordHistory)
+}
+
+// deleteDocumentTx deletes pre and its sections in one transaction. The caller
+// has already authorized and read the history toggle through the pool (reads
+// inside the transaction would need a second connection). Inside, the document is
+// locked and re-read so the snapshot matches the sections deleted; a document
+// deleted or archived while waiting for the lock is not found.
+func (s *MemoryService) deleteDocumentTx(ctx context.Context, pre *models.Document, recordHistory bool) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txDocs := repository.NewDocumentRepository(tx)
 		txSections := repository.NewSectionRepository(tx)
 
-		// Lock, then re-read so the snapshot and the delete see the same sections.
 		if _, err := txDocs.LockByID(ctx, pre.ID); err != nil {
 			return fmt.Errorf("lock document: %w", err)
 		}
@@ -2038,45 +2021,7 @@ func (s *MemoryService) DeleteDocumentByID(ctx context.Context, id uuid.UUID, ov
 
 	recordHistory := s.historyEnabledFor(ctx, doc.TenantID)
 
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		txDocs := repository.NewDocumentRepository(tx)
-		txSections := repository.NewSectionRepository(tx)
-
-		// A document deleted or archived while waiting for the lock is not found.
-		if _, err := txDocs.LockByID(ctx, doc.ID); err != nil {
-			return fmt.Errorf("lock document: %w", err)
-		}
-		// Re-read under the lock so the snapshot matches the sections deleted below.
-		locked, err := txDocs.GetByID(ctx, repository.ReadTenants(doc.TenantID), doc.ID)
-		if err != nil {
-			return err
-		}
-		var beforeSnap *string
-		if recordHistory {
-			beforeSnap = docBeforeSnapshot(locked)
-		}
-
-		if err := txSections.DeleteByDocumentID(ctx, doc.TenantID, doc.ID); err != nil {
-			return fmt.Errorf("delete sections: %w", err)
-		}
-		if err := txDocs.Delete(ctx, doc.TenantID, doc.ID); err != nil {
-			return fmt.Errorf("delete document: %w", err)
-		}
-
-		if recordHistory {
-			subj, email := s.actorFields(ctx)
-			s.logMutationTx(ctx, tx, repository.MutationEvent{
-				TenantID:     doc.TenantID,
-				DocumentID:   doc.ID,
-				DocumentPath: doc.Path(),
-				OpType:       models.MutationOpDeleteDocument,
-				ActorSubject: subj,
-				ActorEmail:   email,
-				Before:       beforeSnap,
-			})
-		}
-		return nil
-	})
+	return s.deleteDocumentTx(ctx, doc, recordHistory)
 }
 
 // DeleteSection removes one section by id, authorized exactly like UpdateSection.
@@ -3842,7 +3787,7 @@ func (s *MemoryService) GetRelated(ctx context.Context, documentID uuid.UUID, li
 	if err != nil {
 		return nil, err
 	}
-	results, err := s.sections.GetRelated(ctx, scope, documentID, limit, guest...)
+	results, err := s.sections.GetRelated(ctx, scope, documentID, paging.Clamp(limit, paging.DefaultRelated), guest...)
 	if err != nil {
 		return nil, err
 	}

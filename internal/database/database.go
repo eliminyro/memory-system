@@ -4,16 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
-	"os"
 	"time"
 
 	"gorm.io/datatypes"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
-	"gorm.io/gorm/logger"
 
 	"github.com/eliminyro/memory-system/internal/authletstore"
 	"github.com/eliminyro/memory-system/internal/authz"
@@ -21,22 +18,30 @@ import (
 	"github.com/eliminyro/memory-system/internal/models"
 )
 
-func Connect(databaseURL string) (*gorm.DB, error) {
+// DefaultMaxOpenConns is the connection pool size used when none is configured.
+const DefaultMaxOpenConns = 10
+
+// ConnectOption tunes Connect.
+type ConnectOption func(*connectOptions)
+
+type connectOptions struct{ maxOpenConns int }
+
+// WithMaxOpenConns sets the pool size; n <= 0 keeps DefaultMaxOpenConns.
+func WithMaxOpenConns(n int) ConnectOption {
+	return func(o *connectOptions) {
+		if n > 0 {
+			o.maxOpenConns = n
+		}
+	}
+}
+
+func Connect(databaseURL string, opts ...ConnectOption) (*gorm.DB, error) {
+	co := connectOptions{maxOpenConns: DefaultMaxOpenConns}
+	for _, o := range opts {
+		o(&co)
+	}
 	db, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{
-		// Match logger.Default, but ignore ErrRecordNotFound: it is control flow
-		// here (callers check errors.Is(err, gorm.ErrRecordNotFound)), not an
-		// error worth logging. Without this the import worker's empty-queue poll
-		// — SELECT ... FOR UPDATE SKIP LOCKED via First() — spams a "record not
-		// found" line on every tick.
-		Logger: logger.New(
-			log.New(os.Stdout, "\r\n", log.LstdFlags),
-			logger.Config{
-				SlowThreshold:             200 * time.Millisecond,
-				LogLevel:                  logger.Warn,
-				IgnoreRecordNotFoundError: true,
-				Colorful:                  true,
-			},
-		),
+		Logger: newSlogGormLogger(slog.Default()),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connect to database: %w", err)
@@ -54,8 +59,8 @@ func Connect(databaseURL string) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get sql.DB: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(10)
-	sqlDB.SetMaxIdleConns(5)
+	sqlDB.SetMaxOpenConns(co.maxOpenConns)
+	sqlDB.SetMaxIdleConns(min(5, co.maxOpenConns))
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 
 	// Enable pgvector extension

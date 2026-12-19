@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/paging"
 	"github.com/eliminyro/memory-system/internal/repository"
 )
 
@@ -51,7 +52,8 @@ func ValidateListOptions(slugPrefix, subcategoryPrefix, orderBy, order *string, 
 		if *limit < 0 {
 			return ListOptions{}, fmt.Errorf("limit must be >= 0")
 		}
-		o.Limit = *limit
+		// 0 keeps "all rows" (omitted MCP limit); a positive limit is clamped to the shared max.
+		o.Limit = min(*limit, paging.Max)
 	}
 	if offset != nil {
 		if *offset < 0 {

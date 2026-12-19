@@ -16,6 +16,7 @@ import (
 
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/paging"
 )
 
 type SectionRepository struct {
@@ -395,9 +396,7 @@ func applyMMR(scored []SearchResult, embs []pgvector.Vector, lambda float64, lim
 // a FULL OUTER JOIN so lexical-only matches are recalled, then fuses them in Go.
 // Scope filters run inside both CTEs, before ranking.
 func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([]SearchResult, error) {
-	if p.Limit <= 0 {
-		p.Limit = 10
-	}
+	p.Limit = paging.Clamp(p.Limit, paging.DefaultSearch)
 
 	tenants := p.TenantIDs
 	vec := p.Embedding.String()
@@ -547,9 +546,7 @@ type RelatedResult struct {
 // leak a tenant outside that set. The service layer computes tenantIDs via
 // readScope/readableTenants and resolves the per-result tenant labels.
 func (r *SectionRepository) GetRelated(ctx context.Context, tenantIDs []uuid.UUID, documentID uuid.UUID, limit int, guestDocs ...uuid.UUID) ([]RelatedResult, error) {
-	if limit <= 0 {
-		limit = 5
-	}
+	limit = paging.Clamp(limit, paging.DefaultRelated)
 
 	sql := `
 		WITH target_avg AS (

@@ -6,6 +6,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pgvector/pgvector-go"
+
+	"github.com/eliminyro/memory-system/internal/paging"
 )
 
 // SimilarityCandidate is an existing document that may collide with a new save.
@@ -41,9 +43,7 @@ func (r *SectionRepository) FindSimilarDocuments(
 	excludeSubcategory *string,
 	excludeSlug string,
 ) ([]SimilarityCandidate, error) {
-	if limit <= 0 {
-		limit = 5
-	}
+	limit = paging.Clamp(limit, paging.DefaultRelated)
 
 	// Write tenant only — never the common pool (see doc comment).
 	tenants := []uuid.UUID{tenantID}

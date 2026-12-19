@@ -238,6 +238,7 @@ stored value always wins over the env default — see
 |----------|---------|-------|
 | `DATABASE_URL` | `postgres://memory:memory@localhost:5432/memory?sslmode=disable` | PostgreSQL DSN (pgvector required). |
 | `SERVER_ADDR` | `:8080` | HTTP listen address. |
+| `DB_MAX_OPEN_CONNS` | `10` | Database connection pool size; must be `>= 1`. |
 | `LOG_LEVEL` | `info` | **seed** — log verbosity. |
 | `EMBEDDING_PROVIDER` | `ollama` | `ollama` \| `gcp` \| `openai` \| `aws` \| `fake`. |
 | `EMBEDDING_DIMENSIONS` | `768` | **Must** equal the dimension your model emits (startup guard enforces it). |
@@ -517,6 +518,13 @@ next version, tags it, builds and pushes a multi-arch image to `ghcr.io/eliminyr
 (mirrored to Docker Hub when its credentials are configured), and runs
 [`goreleaser`](.goreleaser.yaml) to produce the `memory-mcp` binary, archives, checksums,
 SBOMs, and a GitHub Release.
+
+## Paging
+
+Every list, search and queue call (REST and MCP) uses one rule: a `limit` of `0` or less
+uses the call's default (search 10, related 5, everything else 50), and a `limit` above 100
+is clamped to 100. The one exception is MCP `list_documents`, which returns everything when
+`limit` is omitted. Empty lists are always `[]`, never `null`.
 
 ## Status and limits
 

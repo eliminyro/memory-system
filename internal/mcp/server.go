@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -58,11 +59,17 @@ Use lint_memory to check knowledge base health — stale docs, sparse content, n
 Categories: learnings, preferences, projects
 Subcategories vary: learnings has go, infrastructure, cicd, etc.`
 
+	// A dry run collects the admin tool names so the instructions cannot drift
+	// from what registerAdminTools registers.
+	var dry toolSet
+	s.registerAdminTools(&dry)
+	adminToolNames := dry.names
+
 	adminInstructions := regularInstructions + `
 
 Admin users can pass tenant_id to any tool to target a specific tenant (including the common pool 00000000-0000-0000-0000-000000000001). Non-admin users cannot use this parameter.
 
-Admin tools: list_tenants, create_tenant, update_tenant, delete_tenant, create_api_key, list_api_keys, revoke_api_key.`
+Admin tools: ` + strings.Join(adminToolNames, ", ") + `.`
 
 	// Regular server — memory tools + delegated-ACL tools (not admin-only: a
 	// tenant#manager who is not a system admin manages grants here; the service
@@ -76,7 +83,7 @@ Admin tools: list_tenants, create_tenant, update_tenant, delete_tenant, create_a
 	s.adminMcp = mcpsdk.NewServer(impl, &mcpsdk.ServerOptions{Instructions: adminInstructions})
 	s.registerTools(s.adminMcp)
 	s.registerACLTools(s.adminMcp)
-	s.registerAdminTools(s.adminMcp)
+	s.registerAdminTools(&toolSet{srv: s.adminMcp})
 	s.adminMcp.AddReceivingMiddleware(logToolCalls)
 
 	return s

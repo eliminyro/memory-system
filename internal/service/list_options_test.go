@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/eliminyro/memory-system/internal/paging"
 	"github.com/eliminyro/memory-system/internal/service"
 )
 
@@ -78,4 +79,14 @@ func TestValidateListOptions_OffsetWithLimitOK(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 10, o.Limit)
 	require.Equal(t, 5, o.Offset)
+}
+
+func TestValidateListOptions_LimitClampedToSharedMax(t *testing.T) {
+	o, err := service.ValidateListOptions(nil, nil, nil, nil, p(paging.Max+500), nil)
+	require.NoError(t, err)
+	require.Equal(t, paging.Max, o.Limit)
+
+	o, err = service.ValidateListOptions(nil, nil, nil, nil, p(0), nil)
+	require.NoError(t, err)
+	require.Equal(t, 0, o.Limit, "0 keeps the unbounded MCP default")
 }
