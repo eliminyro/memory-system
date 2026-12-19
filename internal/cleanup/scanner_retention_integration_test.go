@@ -319,3 +319,28 @@ func TestScannerArchive_GraceArchivesStale(t *testing.T) {
 		Count(&auditRows).Error)
 	require.Equal(t, int64(1), auditRows, "one archive audit row (content preserved)")
 }
+
+// TestScanner_PanicInOneTenantContinues: a panic while scanning one tenant is
+// counted as that tenant's error and the cycle still scans the others.
+func TestScanner_PanicInOneTenantContinues(t *testing.T) {
+	db := openScanPG(t)
+	bad, good := seedScanTenant(t, db), seedScanTenant(t, db)
+	require.NoError(t, db.Model(&models.Tenant{}).Where("id IN ?", []uuid.UUID{bad, good}).
+		Update("cleanup_scan_enabled", true).Error)
+	t.Cleanup(func() { db.Exec("DELETE FROM tenants WHERE id IN ?", []uuid.UUID{bad, good}) })
+
+	sc := newScanner(db, scanGC{cleanup: true}, nil)
+	scanned := map[uuid.UUID]bool{}
+	cleanup.SetScanOne(sc, func(_ context.Context, id uuid.UUID, _ *cleanup.ScanStats) error {
+		if id == bad {
+			panic("injected")
+		}
+		scanned[id] = true
+		return nil
+	})
+
+	stats, err := sc.RunOnce(context.Background())
+	require.NoError(t, err)
+	require.True(t, scanned[good], "tenant after the panicking one is still scanned")
+	require.Equal(t, 1, stats.Errors, "the panic counts as one tenant error")
+}

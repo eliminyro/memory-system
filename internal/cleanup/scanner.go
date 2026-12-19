@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -68,6 +69,9 @@ type Scanner struct {
 
 	wg      sync.WaitGroup
 	changed <-chan struct{}
+
+	// scanOne scans one tenant; a field so tests can inject a failing tenant.
+	scanOne func(ctx context.Context, tenantID uuid.UUID, stats *ScanStats) error
 }
 
 // SetConfigChanged makes the loop re-read the interval when ch signals, so a
@@ -103,7 +107,7 @@ func NewScanner(
 	notifier *Notifier,
 	logger *slog.Logger,
 ) *Scanner {
-	return &Scanner{
+	s := &Scanner{
 		lint:      lint,
 		tenants:   tenants,
 		queue:     queue,
@@ -115,6 +119,8 @@ func NewScanner(
 		notifier:  notifier,
 		logger:    logger,
 	}
+	s.scanOne = s.scanTenant
+	return s
 }
 
 // scanExcluded returns the doc_types the scanner skips (cleanup_scan=false).
@@ -144,7 +150,7 @@ func (s *Scanner) RunOnce(ctx context.Context) (ScanStats, error) {
 		for _, tenant := range allTenants {
 			if tenant.CleanupScanEnabled {
 				stats.TenantsScanned++
-				if err := s.scanTenant(ctx, tenant.ID, &stats); err != nil {
+				if err := s.scanTenantSafe(ctx, tenant.ID, &stats); err != nil {
 					s.logger.Warn("cleanup scan: tenant failed", "tenant_id", tenant.ID, "error", err)
 					stats.Errors++
 				}
@@ -187,6 +193,17 @@ func (s *Scanner) RunOnce(ctx context.Context) (ScanStats, error) {
 	}
 
 	return stats, nil
+}
+
+// scanTenantSafe turns a panic in one tenant's scan into an error, so the
+// cycle continues with the next tenant.
+func (s *Scanner) scanTenantSafe(ctx context.Context, tenantID uuid.UUID, stats *ScanStats) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+		}
+	}()
+	return s.scanOne(ctx, tenantID, stats)
 }
 
 func (s *Scanner) scanTenant(ctx context.Context, tenantID uuid.UUID, stats *ScanStats) error {
