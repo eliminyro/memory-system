@@ -1,9 +1,11 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -85,6 +87,24 @@ func (r *DocumentRepository) LockByID(ctx context.Context, id uuid.UUID) (uuid.U
 		return uuid.Nil, nil
 	}
 	return row.ID, res.Error
+}
+
+// LockAscending row-locks the documents in ascending id order so writers that
+// lock several documents cannot deadlock. Missing rows are skipped; callers
+// re-read the documents under the lock.
+func (r *DocumentRepository) LockAscending(ctx context.Context, ids ...uuid.UUID) error {
+	for _, id := range sortedDocumentIDs(ids) {
+		if _, err := r.LockByID(ctx, id); err != nil {
+			return fmt.Errorf("lock document %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func sortedDocumentIDs(ids []uuid.UUID) []uuid.UUID {
+	sorted := append([]uuid.UUID(nil), ids...)
+	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i][:], sorted[j][:]) < 0 })
+	return sorted
 }
 
 // GetByPath resolves a document by path across the given tenant-id set plus any

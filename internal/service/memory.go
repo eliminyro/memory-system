@@ -1637,7 +1637,7 @@ func (s *MemoryService) autoChainPrevious(ctx context.Context, tid uuid.UUID, do
 	}
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// The insert's FK checks lock both documents; take them in the merge's order.
-		if lerr := lockDocumentsAscending(ctx, repository.NewDocumentRepository(tx), doc.ID, prior.ID); lerr != nil {
+		if lerr := repository.NewDocumentRepository(tx).LockAscending(ctx, doc.ID, prior.ID); lerr != nil {
 			return lerr
 		}
 		_, _, cerr := repository.NewEdgeRepository(tx).Create(ctx, edge)
@@ -3900,7 +3900,7 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 		txEdges := repository.NewEdgeRepository(tx)
 		txDocs := repository.NewDocumentRepository(tx)
 		// The insert's FK checks lock both documents; take them in the merge's order.
-		if lerr := lockDocumentsAscending(ctx, txDocs, sourceID, targetID); lerr != nil {
+		if lerr := txDocs.LockAscending(ctx, sourceID, targetID); lerr != nil {
 			return lerr
 		}
 		created, wasNew, cerr := txEdges.Create(ctx, edge)
