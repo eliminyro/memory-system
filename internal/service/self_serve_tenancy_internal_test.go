@@ -211,3 +211,10 @@ func TestCreateTenantUserErr_DuplicateEmailIsInputError(t *testing.T) {
 	require.NotErrorIs(t, got, apperr.ErrInvalidInput)
 	require.ErrorIs(t, got, other)
 }
+
+// Bug caught: mapping the duplicate to an input error hid it from provisioning,
+// which adopts the existing user on an email collision.
+func TestEmailTakenStillClassifiedAsEmailCollision(t *testing.T) {
+	dup := errors.New(`ERROR: duplicate key value violates unique constraint "idx_tenant_users_email" (SQLSTATE 23505)`)
+	require.True(t, isEmailUniqueViolation(createTenantUserErr(dup)))
+}

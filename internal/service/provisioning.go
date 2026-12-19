@@ -103,6 +103,9 @@ func emailDomain(email string) string {
 // ("...unique constraint \"idx_tenant_users_email\"") and sqlite ("UNIQUE
 // constraint failed: tenants.name").
 func isEmailUniqueViolation(err error) bool {
+	if errors.Is(err, errEmailTaken) {
+		return true
+	}
 	return isUniqueViolation(err) && strings.Contains(strings.ToLower(err.Error()), "email")
 }
 

@@ -2618,10 +2618,13 @@ func roleElevatedTuple(tenantID uuid.UUID, role, subjectID string) (authz.Tuple,
 // tenant_users row and seeding membership tuples (+ admin when role==admin,
 // + owner when role==owner). Admin-gated; the lifecycle seam for user grants
 // (no in-band tool writes tuples).
+// errEmailTaken marks a duplicate email; provisioning matches it to adopt the existing user.
+var errEmailTaken = errors.New("a user with this email already exists")
+
 // createTenantUserErr turns a duplicate email into an input error (400), not a 500.
 func createTenantUserErr(err error) error {
 	if isEmailUniqueViolation(err) {
-		return fmt.Errorf("%w: a user with this email already exists", apperr.ErrInvalidInput)
+		return fmt.Errorf("%w: %w", apperr.ErrInvalidInput, errEmailTaken)
 	}
 	return fmt.Errorf("create tenant_user: %w", err)
 }
