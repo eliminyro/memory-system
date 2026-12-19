@@ -4,12 +4,13 @@ package authletstore
 
 import (
 	"context"
-	"os"
 	"sync"
 	"testing"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+
+	"github.com/eliminyro/memory-system/internal/testdb"
 )
 
 // authletTables lists every model backing the store, in AutoMigrate/teardown order.
@@ -25,25 +26,10 @@ func authletTables() []any {
 
 // openTestPG returns a Postgres-backed *gorm.DB with the authlet tables migrated
 // fresh. Unlike openTestDB (sqlite :memory:, one connection, serializes every
-// txn), Postgres gives real READ COMMITTED concurrency — the only way to exercise
-// the check-then-act races in ConsumeOnce / MarkUsed.
-//
-// Reads TEST_DATABASE_URL and skips if unset, e.g.:
-//
-//	docker run -d --name memsys-authlet-pg \
-//	  -e POSTGRES_USER=memory -e POSTGRES_PASSWORD=memory -e POSTGRES_DB=memory \
-//	  -p 5433:5432 pgvector/pgvector:pg17
-//	TEST_DATABASE_URL='postgres://memory:memory@localhost:5433/memory?sslmode=disable' \
-//	  go test -tags=integration ./internal/authletstore/...
-//
-// Each test drops and re-creates the tables (public schema) for isolation; the
-// package runs tests sequentially, so the shared schema is safe.
+// txn), Postgres gives real READ COMMITTED concurrency for the ConsumeOnce / MarkUsed races.
 func openTestPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; a Postgres DB is required to exercise the READ COMMITTED race (sqlite serializes transactions)")
-	}
+	dsn := testdb.DSN(t, "empty", nil)
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open postgres: %v", err)

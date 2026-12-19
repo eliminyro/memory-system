@@ -4,33 +4,21 @@ package staleness_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/eliminyro/memory-system/internal/database"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/staleness"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
 
 // Two concurrent patches to different fields of the same doc_type row both survive:
 // Patch serializes the read-merge-write, where the old unlocked flow let the second
 // writer overwrite the first with a stale merge.
 func TestPolicyStorePatch_ConcurrentPatchesBothSurvive(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	require.NoError(t, err)
-	require.NoError(t, database.Migrate(db, "fake", "fake", 768, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	db := pgtest.Open(t)
 
 	const docType = models.DocTypeHandoff
 	var orig []models.DocTypePolicy

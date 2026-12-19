@@ -17,10 +17,10 @@ golangci-lint run
 # unit tests
 go test ./...
 
-# integration tests need a pgvector database; -p 1 serializes packages so
-# parallel AutoMigrate runs don't race on the shared database.
+# integration tests need a pgvector server whose role may create databases;
+# each package gets its own database cloned from a migrated template.
 export TEST_DATABASE_URL='postgres://memory:memory@localhost:5432/memory?sslmode=disable'
-go test -tags=integration -p 1 ./...
+go test -tags=integration ./...
 ```
 
 ## Pull requests

@@ -5,7 +5,6 @@ package database_test
 import (
 	"context"
 	"errors"
-	"os"
 	"testing"
 	"time"
 
@@ -13,35 +12,20 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"github.com/eliminyro/memory-system/internal/database"
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
-
-const notifyDim = 768
 
 func openNotifyPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	require.NoError(t, err)
-	require.NoError(t, database.Migrate(db, "fake", "fake", notifyDim,
-		database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
+	return pgtest.Open(t)
 }
 
 // listenConn opens a dedicated pgx connection LISTENing on the instance_config
 // channel, cleaned up with the test.
 func listenConn(t *testing.T) *pgx.Conn {
 	t.Helper()
-	conn, err := pgx.Connect(context.Background(), os.Getenv("TEST_DATABASE_URL"))
+	conn, err := pgx.Connect(context.Background(), pgtest.DSN(t))
 	require.NoError(t, err)
 	_, err = conn.Exec(context.Background(), "LISTEN "+models.InstanceConfigNotifyChannel)
 	require.NoError(t, err)

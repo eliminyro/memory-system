@@ -6,7 +6,6 @@ import (
 	"context"
 	"log/slog"
 	"math/rand"
-	"os"
 	"testing"
 	"time"
 
@@ -16,33 +15,17 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/eliminyro/memory-system/internal/cleanup"
-	"github.com/eliminyro/memory-system/internal/database"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/repository"
 	"github.com/eliminyro/memory-system/internal/staleness"
+	"github.com/eliminyro/memory-system/internal/testdb/pgtest"
 )
 
 const scanTestDim = 768
 
 func openScanPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
-	db, err := database.Connect(dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if err := database.Migrate(db, "fake", "fake", scanTestDim, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
+	return pgtest.Open(t)
 }
 
 // scanGC is a configurable cleanup.GlobalConfig driving the scanner's gates.

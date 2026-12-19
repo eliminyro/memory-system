@@ -84,7 +84,7 @@ func newAuthzFixture(t *testing.T) *authzFixture {
 	require.NoError(t, store.Write(ctx, authzseed.TenantSystemEdge(models.BootstrapTenantID)))
 	require.NoError(t, store.Write(ctx, authzseed.CommonPoolViewerWildcard()))
 
-	// Start every test from an empty common pool. The suite runs -p 1 and each
+	// Start every test from an empty common pool. Each package has its own database and each
 	// fixture seeds 2 pool docs (docC/docC2 below) readable by all tests via
 	// CommonPoolViewerWildcard; without this they accumulate across the run, and
 	// because the fake embedder ties every vector at ~0.74 similarity an
@@ -131,7 +131,7 @@ func newAuthzFixture(t *testing.T) *authzFixture {
 // document relation_tuples — mirroring the retention delete's child-cleanup
 // order (retention.go). It intentionally writes NO deletion_events: this is
 // test-fixture isolation, not a real deletion, so retention/audit counts stay
-// untouched. Safe under the suite's -p 1 (no concurrent fixture).
+// untouched. Safe: the package's database is private (no concurrent fixture).
 func resetCommonPool(db *gorm.DB) error {
 	const sql = `
 		WITH victims AS (

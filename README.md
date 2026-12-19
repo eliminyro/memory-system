@@ -506,11 +506,11 @@ go test ./...           # unit tests
 ```
 
 Integration tests are behind a build tag and need a live PostgreSQL (with `pgvector`).
-Point `TEST_DATABASE_URL` at it and serialize packages so parallel migrations don't race:
+Point `TEST_DATABASE_URL` at it (the role needs `CREATEDB`; each test package runs in its own database cloned from a migrated template):
 
 ```bash
 export TEST_DATABASE_URL='postgres://memory:memory@localhost:5432/memory?sslmode=disable'
-go test -tags=integration -p 1 ./...
+go test -tags=integration ./...
 ```
 
 Releases are automated: on a green CI run on `master`, the release workflow computes the

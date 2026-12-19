@@ -4,29 +4,19 @@ package authz
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+
+	"github.com/eliminyro/memory-system/internal/testdb"
 )
 
-// openTestPG returns a fresh-migrated Postgres *gorm.DB. Reads TEST_DATABASE_URL,
-// skips when unset, e.g.:
-//
-//	docker run -d --name authz-pg \
-//	  -e POSTGRES_USER=memory -e POSTGRES_PASSWORD=memory -e POSTGRES_DB=memory \
-//	  -p 5434:5432 pgvector/pgvector:pg17
-//	TEST_DATABASE_URL='postgres://memory:memory@localhost:5434/memory?sslmode=disable' \
-//	  go test -tags=integration ./internal/authz/...
-//
-// The table is dropped/recreated per test for isolation (package tests run sequentially).
+// openTestPG returns a Postgres *gorm.DB on this process's private database with
+// the relation_tuples table recreated per test.
 func openTestPG(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; Postgres integration test skipped")
-	}
+	dsn := testdb.DSN(t, "empty", nil)
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open postgres: %v", err)

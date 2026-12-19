@@ -100,7 +100,7 @@ func TestImportJobRepository_HeartbeatAndRequeue(t *testing.T) {
 	tenant := uuid.New()
 
 	// Created already running: ClaimNext would take whichever queued job is oldest,
-	// which on a shared database may belong to another test.
+	// which may belong to another test of this package.
 	job := &models.ImportJob{TenantID: tenant, Status: models.ImportJobStatusRunning, Archive: []byte("a")}
 	require.NoError(t, repo.Create(ctx, job))
 
