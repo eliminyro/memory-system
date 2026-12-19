@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -42,7 +43,7 @@ func TestAPIKeyMiddleware401IsJSON(t *testing.T) {
 		{
 			name:      "rejected key",
 			authValue: "Bearer foo",
-			validator: stubValidator{err: errors.New("not found")},
+			validator: stubValidator{err: ErrInvalidKey},
 			wantError: "invalid_token",
 		},
 	}
@@ -104,5 +105,28 @@ func TestAPIKeyMiddlewareAllowsValidKey(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d want 200", rec.Code)
+	}
+}
+
+// A failed key lookup that is not "unknown key" (DB outage) must not look like a
+// bad credential: clients drop tokens on 401.
+func TestAPIKeyMiddlewareLookupFailureIs500(t *testing.T) {
+	mw := APIKeyMiddleware(stubValidator{err: errors.New("connection refused")})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer foo")
+	rec := httptest.NewRecorder()
+	mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("inner handler should not be called")
+	})).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d want 500", rec.Code)
+	}
+	if got := rec.Body.String(); strings.Contains(got, "connection refused") {
+		t.Fatalf("body leaks the internal error: %q", got)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] != "internal error" {
+		t.Fatalf("body=%q want JSON {\"error\":\"internal error\"}", rec.Body.String())
 	}
 }

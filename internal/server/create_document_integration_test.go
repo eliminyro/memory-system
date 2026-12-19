@@ -119,7 +119,7 @@ func TestCreateDocument_ManagerCreatesIntoManagedTenant(t *testing.T) {
 }
 
 // TestCreateDocument_NoManageRightsRefused proves a caller with no manage rights
-// on the target tenant is refused at the handler (403), no document written.
+// on their own context tenant is refused at the handler (403), no document written.
 func TestCreateDocument_NoManageRightsRefused(t *testing.T) {
 	f := newWriteAPIFixture(t)
 	tenant, err := f.svc.CreateTenant(f.adminCtx, "wr-none-"+uuid.NewString(), "", models.TenantTypeShared)

@@ -51,23 +51,23 @@ func TestResolveKeySubject(t *testing.T) {
 		admin     bool
 		requested *string
 		want      string
-		wantErr   bool
+		wantErr   error
 	}{
-		{"non-admin gets own subject", callerCtx("alice"), false, nil, "alice", false},
-		{"non-admin naming self", callerCtx("alice"), false, str("alice"), "alice", false},
-		{"non-admin naming another", callerCtx("alice"), false, str("bob"), "", true},
-		{"non-admin without a subject", context.Background(), false, nil, "", true},
-		{"non-admin on a svc principal", callerCtx("svc:" + tid.String()), false, nil, "", true},
-		{"wildcard", callerCtx("alice"), true, str("*"), "", true},
-		{"svc principal requested", callerCtx("admin"), true, str("svc:" + tid.String()), "", true},
-		{"admin names a member", callerCtx("admin"), true, str("member"), "member", false},
-		{"admin names a non-member", callerCtx("admin"), true, str("stranger"), "", true},
+		{"non-admin gets own subject", callerCtx("alice"), false, nil, "alice", nil},
+		{"non-admin naming self", callerCtx("alice"), false, str("alice"), "alice", nil},
+		{"non-admin naming another", callerCtx("alice"), false, str("bob"), "", apperr.ErrForbidden},
+		{"non-admin without a subject", context.Background(), false, nil, "", apperr.ErrForbidden},
+		{"non-admin on a svc principal", callerCtx("svc:" + tid.String()), false, nil, "", apperr.ErrForbidden},
+		{"wildcard", callerCtx("alice"), true, str("*"), "", apperr.ErrInvalidInput},
+		{"svc principal requested", callerCtx("admin"), true, str("svc:" + tid.String()), "", apperr.ErrInvalidInput},
+		{"admin names a member", callerCtx("admin"), true, str("member"), "member", nil},
+		{"admin names a non-member", callerCtx("admin"), true, str("stranger"), "", apperr.ErrInvalidInput},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			got, err := svc.resolveKeySubject(c.ctx, tid, c.admin, c.requested)
-			if c.wantErr {
-				require.ErrorIs(t, err, apperr.ErrInvalidInput)
+			if c.wantErr != nil {
+				require.ErrorIs(t, err, c.wantErr)
 				return
 			}
 			require.NoError(t, err)

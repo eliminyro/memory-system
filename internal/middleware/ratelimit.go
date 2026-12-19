@@ -149,7 +149,9 @@ func RateLimit(cfg RateLimitConfig) func(http.Handler) http.Handler {
 			rl := dyn.current(cfg.RateLimitRPS(), cfg.RateLimitBurst())
 			if !rl.limiterFor(rateKey(r, cfg.TrustedProxyDepth())).Allow() {
 				w.Header().Set("Retry-After", "1")
-				http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate limit exceeded"}` + "\n"))
 				return
 			}
 			next.ServeHTTP(w, r)

@@ -166,9 +166,13 @@ func (h *apiHandler) importStatus(w http.ResponseWriter, r *http.Request) {
 // canImportInto authorizes the relational import surface (design.md §8): a
 // system admin may target any tenant; otherwise the caller must manage the
 // target tenant (tenant#manager, which includes tenant#admin via the manager
-// relation's rewrite — design.md §1a). Everyone else is refused: 403, no job.
-func (h *apiHandler) canImportInto(ctx context.Context, tenantID uuid.UUID) bool {
-	return h.memory.IsAdmin(ctx) || h.memory.CanManageTenant(ctx, tenantID)
+// relation's rewrite — design.md §1a). Everyone else is refused with no job:
+// 404 when they cannot see the tenant, 403 when they can.
+func (h *apiHandler) canImportInto(ctx context.Context, tenantID uuid.UUID) error {
+	if h.memory.IsAdmin(ctx) || h.memory.CanManageTenant(ctx, tenantID) {
+		return nil
+	}
+	return h.memory.DenyTenantAction(ctx, tenantID, "manager access required on this tenant")
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -194,16 +198,27 @@ func pathUUID(w http.ResponseWriter, r *http.Request, name, label string) (uuid.
 	return id, true
 }
 
-// decodeJSON decodes the request body into dst. On failure it writes a 400
-// "invalid body" and returns false; the caller must return immediately when it
-// returns false. Handlers with a deliberately optional/tolerant body must NOT use
+// decodeJSON decodes the request body into dst. On failure it writes a 413 for an
+// oversized body or a 400 "invalid body", and returns false; the caller must
+// return immediately when it returns false. Handlers with a deliberately optional/tolerant body must NOT use
 // this — they ignore the decode error rather than 400 on it.
 func decodeJSON[T any](w http.ResponseWriter, r *http.Request, dst *T) bool {
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid body")
+		writeBodyErr(w, err)
 		return false
 	}
 	return true
+}
+
+// writeBodyErr answers a failed body decode: 413 when the size cap was hit,
+// otherwise 400.
+func writeBodyErr(w http.ResponseWriter, err error) {
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid body")
 }
 
 // optFloat distinguishes an omitted JSON key (Present=false) from an explicit
@@ -239,14 +254,17 @@ func jsonList[T any](s []T) []T {
 	return s
 }
 
-// writeErr maps apperr sentinels to HTTP status + JSON {error}. Only the safe
-// sentinels (ErrNotFound / ErrInvalidInput) put their message on the wire; any
+// writeErr maps apperr sentinels to HTTP status + JSON {error}: ErrNotFound 404
+// (also for a target the caller cannot read), ErrForbidden 403, ErrInvalidInput
+// 400. Only these safe sentinels put their message on the wire; any
 // other error is logged and returns a generic body so internal strings (SQL,
 // driver, connection-string fragments) never leak to /api callers.
 func writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, apperr.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, apperr.ErrForbidden):
+		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, apperr.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
@@ -726,8 +744,8 @@ func (h *apiHandler) createDocument(w http.ResponseWriter, r *http.Request) {
 	if override != nil {
 		tenantID = *override
 	}
-	if !h.canImportInto(ctx, tenantID) {
-		writeError(w, http.StatusForbidden, "not authorized to write to this tenant")
+	if err := h.canImportInto(ctx, tenantID); err != nil {
+		writeErr(w, err)
 		return
 	}
 	ctx = auth.WithTenantID(ctx, tenantID)
@@ -774,8 +792,7 @@ func settingsResponse(t *models.Tenant) tenantSettingsResponse {
 
 // getTenantSettings backs GET /tenants/{id}/settings: the read path of
 // UpdateTenantSettings (all field pointers nil), gated by CanManageTenant. A
-// read denial surfaces as 400 (ErrInvalidInput) via writeErr — deliberately not
-// writeACLErr, which would misclassify a validation error as 403.
+// read denial is 404 when the caller cannot see the tenant, 403 when they can.
 func (h *apiHandler) getTenantSettings(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathUUID(w, r, "id", "tenant")
 	if !ok {
@@ -791,7 +808,7 @@ func (h *apiHandler) getTenantSettings(w http.ResponseWriter, r *http.Request) {
 
 // patchTenantSettings backs PATCH /tenants/{id}/settings: the write path of
 // UpdateTenantSettings, gated by the tenant's self-service policy (manager, or
-// admin when locked). The self-service-lock denial surfaces as 400 via writeErr.
+// admin when locked). The self-service-lock denial is a 403 via writeErr.
 func (h *apiHandler) patchTenantSettings(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathUUID(w, r, "id", "tenant")
 	if !ok {

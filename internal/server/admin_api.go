@@ -74,8 +74,8 @@ type configRefresher interface {
 }
 
 // adminOnly refuses non-admins with a clean 403 before dispatch. Service methods
-// re-check (defense in depth) but surface denial as 400; the web page needs a
-// true 403 to gate its UI.
+// re-check (defense in depth) and surface denial as 403 too; this gate answers
+// before dispatch so the web page can gate its UI.
 func adminOnly(svc *service.MemoryService) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -495,12 +495,13 @@ func (h *adminAPIHandler) getMetrics(w http.ResponseWriter, r *http.Request) {
 // Shared between the admin and relational import surfaces (design.md §8) via
 // enqueueImportShared / importStatusShared, so the upload/status mechanics
 // aren't duplicated between adminAPIHandler and apiHandler.
-type importAuthorizer func(ctx context.Context, tenantID uuid.UUID) bool
+// It returns nil when allowed, else the denial error (not found or forbidden).
+type importAuthorizer func(ctx context.Context, tenantID uuid.UUID) error
 
 // allowAnyTenant is the admin surface's importAuthorizer: unrestricted,
 // because the whole /api/admin subtree already sits behind adminOnly before
 // this ever runs (a system admin may direct an import at any tenant).
-func allowAnyTenant(context.Context, uuid.UUID) bool { return true }
+func allowAnyTenant(context.Context, uuid.UUID) error { return nil }
 
 // enqueueImport accepts a zip archive upload (multipart form file field
 // "archive"), persists it as a queued import_jobs row, and returns the job id
@@ -519,7 +520,7 @@ func (h *adminAPIHandler) enqueueImport(w http.ResponseWriter, r *http.Request) 
 // optionally overridden by a "tenant_id" form field), authorize the resolved
 // target via authorize, then persist a queued import_jobs row. Oversized
 // uploads are rejected 413 via http.MaxBytesReader; a missing/malformed
-// tenant or archive is 400; an authorize failure is 403.
+// tenant or archive is 400; an authorize failure is 404 or 403.
 func enqueueImportShared(w http.ResponseWriter, r *http.Request, jobs importJobStore, maxUploadBytes int64, authorize importAuthorizer, preAuthorize func(context.Context) bool) {
 	// Cheap identity-level gate BEFORE the (up to maxUploadBytes) archive is
 	// buffered, so a caller who could never import anywhere is refused without
@@ -559,8 +560,8 @@ func enqueueImportShared(w http.ResponseWriter, r *http.Request, jobs importJobS
 		writeError(w, http.StatusBadRequest, "no target tenant: pass tenant_id or authenticate with a tenant-scoped key")
 		return
 	}
-	if !authorize(r.Context(), tenantID) {
-		writeError(w, http.StatusForbidden, "not authorized to import into this tenant")
+	if err := authorize(r.Context(), tenantID); err != nil {
+		writeErr(w, err)
 		return
 	}
 
@@ -627,8 +628,8 @@ func importStatusShared(w http.ResponseWriter, r *http.Request, jobs importJobSt
 	if override != nil {
 		tenantID = *override
 	}
-	if !authorize(r.Context(), tenantID) {
-		writeError(w, http.StatusForbidden, "not authorized to view this tenant's import jobs")
+	if err := authorize(r.Context(), tenantID); err != nil {
+		writeErr(w, err)
 		return
 	}
 	job, err := jobs.GetStatusByID(r.Context(), id, tenantID)

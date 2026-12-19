@@ -184,6 +184,8 @@ func (s *MemoryService) ProvisionPersonalTenant(ctx context.Context, email, disp
 	// retry against its own tenant).
 	if tu, err := s.resolveSubjectByEmail(ctx, email); err == nil {
 		return tu.TenantID.String(), nil
+	} else if !errors.Is(err, apperr.ErrNotFound) {
+		return "", err
 	}
 
 	base := strings.TrimSpace(displayName)

@@ -345,8 +345,9 @@ func (s *Server) RevokeUser(ctx context.Context, _ *mcpsdk.CallToolRequest, inpu
 }
 
 // toolErr maps a service error to an MCP tool result: the safe sentinels
-// (ErrNotFound / ErrInvalidInput) become a clean errorResult (isError tool
-// result, mirroring the HTTP surface's writeErr 404/400). Anything else is
+// (ErrNotFound / ErrForbidden / ErrInvalidInput) become a clean errorResult
+// (isError tool result; the message starts "not found", "forbidden" or
+// "invalid input", mirroring the HTTP surface's writeErr 404/403/400). Anything else is
 // logged server-side and returned as a generic "<prefix>: internal error"
 // isError result — never a returned Go error carrying the raw message. This
 // mirrors HTTP writeErr's {"error":"internal error"}: because the go-sdk
@@ -356,7 +357,7 @@ func (s *Server) RevokeUser(ctx context.Context, _ *mcpsdk.CallToolRequest, inpu
 // client. Returning a generic errorResult keeps the raw message off the wire
 // regardless of SDK surfacing.
 func toolErr(prefix string, err error) (*mcpsdk.CallToolResult, any, error) {
-	if errors.Is(err, apperr.ErrInvalidInput) || errors.Is(err, apperr.ErrNotFound) {
+	if errors.Is(err, apperr.ErrInvalidInput) || errors.Is(err, apperr.ErrNotFound) || errors.Is(err, apperr.ErrForbidden) {
 		return errorResult(err.Error()), nil, nil
 	}
 	slog.Default().Error("mcp tool internal error", "prefix", prefix, "error", err)

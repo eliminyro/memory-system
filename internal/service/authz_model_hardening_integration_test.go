@@ -33,7 +33,7 @@ func TestUpdateMyTenantSettingsRequiresManager(t *testing.T) {
 	memberTU, err := svc.GrantTenantUser(adminCtx, "mem-"+uuid.NewString()+"@example.com", shared.ID, models.TenantUserRoleMember)
 	require.NoError(t, err)
 	_, err = svc.UpdateMyTenantSettings(ctxFor(shared.ID, memberTU.ID.String()), bptrLocal(true), nil, false, nil, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "a shared tenant's plain member must be refused")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "a shared tenant's plain member must be refused")
 
 	// The refused edit left the duplicate guard unchanged (not armed).
 	adminRead := auth.WithTenantID(auth.WithLocalAdmin(context.Background()), shared.ID)

@@ -31,7 +31,7 @@ func resultText(t *testing.T, res *mcpsdk.CallToolResult) string {
 
 // TestToolErr proves the shared MCP error mapper every memory-tool and
 // admin/ACL handler routes through (B16/B18, R10/R17, RG1): the safe sentinels
-// (ErrNotFound, ErrInvalidInput) become a clean errorResult carrying their
+// (ErrNotFound, ErrForbidden, ErrInvalidInput) become a clean errorResult carrying their
 // message (isError tool result, no Go error — mirroring the HTTP surface's
 // 404/400), while anything else is logged server-side and returned as a generic
 // "<prefix>: internal error" isError result — never a Go error carrying the raw
@@ -57,6 +57,31 @@ func TestToolErr(t *testing.T) {
 		}
 		if res == nil || !res.IsError {
 			t.Fatalf("res = %+v, want an isError tool result", res)
+		}
+	})
+
+	// Each outcome reads differently to the client: a caller can tell "not found"
+	// from "forbidden" from "invalid input" without a Go error.
+	t.Run("the three outcomes carry distinct messages", func(t *testing.T) {
+		for _, c := range []struct {
+			sentinel error
+			want     string
+		}{
+			{apperr.ErrNotFound, "not found: document x"},
+			{apperr.ErrForbidden, "forbidden: manager required"},
+			{apperr.ErrInvalidInput, "invalid input: bad slug"},
+		} {
+			detail := strings.SplitN(c.want, ": ", 2)[1]
+			res, _, err := toolErr("x", fmt.Errorf("%w: %s", c.sentinel, detail))
+			if err != nil {
+				t.Fatalf("%v: Go error = %v, want nil", c.sentinel, err)
+			}
+			if res == nil || !res.IsError {
+				t.Fatalf("%v: res = %+v, want an isError tool result", c.sentinel, res)
+			}
+			if got := resultText(t, res); got != c.want {
+				t.Fatalf("text = %q, want %q", got, c.want)
+			}
 		}
 	})
 

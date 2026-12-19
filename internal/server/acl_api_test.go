@@ -15,7 +15,7 @@ import (
 )
 
 // fakeACLService stubs aclService for handler unit tests: each method returns
-// whatever error is configured, so tests can drive every writeACLErr branch
+// whatever error is configured, so tests can drive every writeErr branch
 // (404 / 403 / 500) without a database. Mirrors fakeImportJobs in
 // import_test.go.
 type fakeACLService struct {
@@ -74,7 +74,7 @@ func grantReq(method, path, body string) *http.Request {
 // TestACLGrantTenant_BadRelation proves a relation outside {viewer, member,
 // manager} is rejected 400. Relation validation now lives solely in the
 // service (which returns apperr.ErrInvalidRelation); the handler delegates and
-// writeACLErr maps that distinct sentinel to 400 (design.md §7).
+// writeErr maps that distinct sentinel to 400 (design.md §7).
 func TestACLGrantTenant_BadRelation(t *testing.T) {
 	fake := &fakeACLService{err: fmt.Errorf("%w: relation must be viewer, member, or manager", apperr.ErrInvalidRelation)}
 	h := &aclAPIHandler{memory: fake}
@@ -92,11 +92,10 @@ func TestACLGrantTenant_BadRelation(t *testing.T) {
 	}
 }
 
-// TestACLGrantTenant_NotAuthorized proves a non-manager caller (service denies
-// via the grant-ceiling matrix, ErrInvalidInput) surfaces as 403, not the
-// service's own 400-shaped sentinel.
+// TestACLGrantTenant_NotAuthorized proves a denial the caller can see (service
+// returns ErrForbidden) surfaces as 403.
 func TestACLGrantTenant_NotAuthorized(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to grant viewer on tenant", apperr.ErrInvalidInput)}
+	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to grant viewer on tenant", apperr.ErrForbidden)}
 	h := &aclAPIHandler{memory: fake}
 	tid := uuid.New()
 
@@ -127,10 +126,10 @@ func TestACLGrantTenant_UnknownEmail(t *testing.T) {
 
 // TestACLGrantTenant_ManagerCannotAppointManager proves the ceiling case
 // explicitly: a manager attempting to grant "manager" is a valid relation
-// value (so it reaches the service) but the service denies it (ErrInvalidInput),
+// value (so it reaches the service) but the service denies it (ErrForbidden),
 // and that must map to 403 (not 400) — the relation itself was well-formed.
 func TestACLGrantTenant_ManagerCannotAppointManager(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to grant manager on tenant", apperr.ErrInvalidInput)}
+	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to grant manager on tenant", apperr.ErrForbidden)}
 	h := &aclAPIHandler{memory: fake}
 	tid := uuid.New()
 
@@ -197,7 +196,7 @@ func TestACLGrantDocument_BadRelation(t *testing.T) {
 // TestACLGrantDocument_NotAuthorized proves a caller who doesn't manage the
 // doc's owning tenant gets 403.
 func TestACLGrantDocument_NotAuthorized(t *testing.T) {
-	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to manage document", apperr.ErrInvalidInput)}
+	fake := &fakeACLService{err: fmt.Errorf("%w: not authorized to manage document", apperr.ErrForbidden)}
 	h := &aclAPIHandler{memory: fake}
 	did := uuid.New()
 
@@ -213,7 +212,7 @@ func TestACLGrantDocument_NotAuthorized(t *testing.T) {
 // TestACLListTenantGrants_NotAuthorized proves the list route also maps a
 // ceiling denial to 403.
 func TestACLListTenantGrants_NotAuthorized(t *testing.T) {
-	fake := &fakeACLService{tenantGrantErr: fmt.Errorf("%w: not authorized to list grants for tenant", apperr.ErrInvalidInput)}
+	fake := &fakeACLService{tenantGrantErr: fmt.Errorf("%w: not authorized to list grants for tenant", apperr.ErrForbidden)}
 	h := &aclAPIHandler{memory: fake}
 	tid := uuid.New()
 
@@ -245,5 +244,43 @@ func TestACLGrantDocument_InvalidID(t *testing.T) {
 	h.mux().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+// Genuine bad input on an ACL route is 400 (it used to be reported as 403).
+func TestACLGrantTenant_InvalidInputIs400(t *testing.T) {
+	fake := &fakeACLService{err: fmt.Errorf("%w: cannot grant tenant-level access on a personal tenant", apperr.ErrInvalidInput)}
+	h := &aclAPIHandler{memory: fake}
+	req := grantReq(http.MethodPost, "/tenants/"+uuid.NewString()+"/grants", `{"email":"a@example.com","relation":"viewer"}`)
+	rec := httptest.NewRecorder()
+	h.mux().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// A caller who cannot see the tenant gets the same 404 as for a missing one.
+func TestACLListTenantGrants_UnreadableTenantIs404(t *testing.T) {
+	fake := &fakeACLService{tenantGrantErr: fmt.Errorf("%w: tenant x", apperr.ErrNotFound)}
+	h := &aclAPIHandler{memory: fake}
+	req := httptest.NewRequest(http.MethodGet, "/tenants/"+uuid.NewString()+"/grants", nil)
+	rec := httptest.NewRecorder()
+	h.mux().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestACLGrantTenant_OversizeBodyIs413(t *testing.T) {
+	h := &aclAPIHandler{memory: &fakeACLService{}}
+	rec := httptest.NewRecorder()
+	req := grantReq(http.MethodPost, "/tenants/"+uuid.NewString()+"/grants", `{"email":"`+strings.Repeat("a", 200)+`"}`)
+	req.Body = http.MaxBytesReader(rec, req.Body, 64)
+	h.mux().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413; body=%s", rec.Code, rec.Body.String())
 	}
 }

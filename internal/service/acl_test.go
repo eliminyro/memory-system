@@ -103,7 +103,7 @@ func TestGrantTenantAccessCeilingDeniesBeforeTouchingDB(t *testing.T) {
 	ctx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
 
 	err := svc.GrantTenantAccess(ctx, tenantID, "user@example.com", authz.RelViewer)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 }
 
 // TestGrantTenantAccessManagerCannotAppointManager proves the manager-ceiling
@@ -118,7 +118,7 @@ func TestGrantTenantAccessManagerCannotAppointManager(t *testing.T) {
 	ctx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
 
 	err := svc.GrantTenantAccess(ctx, tenantID, "user@example.com", authz.RelManager)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 }
 
 // TestRevokeTenantAccessCeilingDeniesBeforeTouchingDB mirrors the grant-side
@@ -132,7 +132,7 @@ func TestRevokeTenantAccessCeilingDeniesBeforeTouchingDB(t *testing.T) {
 	ctx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
 
 	err := svc.RevokeTenantAccess(ctx, tenantID, "user@example.com", authz.RelViewer)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 }
 
 func TestListTenantGrantsDeniesWithoutManagerCeiling(t *testing.T) {
@@ -144,7 +144,41 @@ func TestListTenantGrantsDeniesWithoutManagerCeiling(t *testing.T) {
 	ctx := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
 
 	_, err := svc.ListTenantGrants(ctx, tenantID)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
+}
+
+// A caller who cannot see the tenant gets the same not-found as for a missing
+// tenant (no existence leak); a visible-but-not-allowed caller gets forbidden.
+func TestTenantDenialSplitsNotFoundFromForbidden(t *testing.T) {
+	store := authz.NewMemoryStore()
+	tenantID := uuid.New()
+	stranger := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: "stranger-" + uuid.NewString()})
+	svc := newACLNoDBSvc(store)
+
+	_, err := svc.ListTenantGrants(stranger, tenantID)
+	require.ErrorIs(t, err, apperr.ErrNotFound)
+	require.NotErrorIs(t, err, apperr.ErrForbidden)
+
+	err = svc.GrantTenantAccess(stranger, tenantID, "user@example.com", authz.RelViewer)
+	require.ErrorIs(t, err, apperr.ErrNotFound)
+
+	err = svc.DenyTenantAction(stranger, tenantID, "nope")
+	require.ErrorIs(t, err, apperr.ErrNotFound)
+}
+
+// Admin-only operations are forbidden (not bad input) for a non-admin.
+func TestAdminOnlyOperationsAreForbiddenForNonAdmin(t *testing.T) {
+	svc := newACLNoDBSvc(authz.NewMemoryStore())
+	member := auth.WithSubject(context.Background(), auth.Subject{Type: auth.SubjectTypeUser, ID: "m-" + uuid.NewString()})
+
+	_, err := svc.ListTenants(member)
+	require.ErrorIs(t, err, apperr.ErrForbidden)
+	require.NotErrorIs(t, err, apperr.ErrInvalidInput)
+
+	require.ErrorIs(t, svc.DeleteTenant(member, uuid.New()), apperr.ErrForbidden)
+
+	_, err = svc.ListAPIKeys(member, uuid.New())
+	require.ErrorIs(t, err, apperr.ErrForbidden)
 }
 
 // TestWritableTenantsNoCandidates proves a subject holding only non-manager

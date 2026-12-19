@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -44,7 +45,10 @@ func TestWriteErr_Mapping(t *testing.T) {
 		want int
 	}{
 		{apperr.ErrNotFound, http.StatusNotFound},
+		{apperr.ErrForbidden, http.StatusForbidden},
+		{fmt.Errorf("wrapped: %w", apperr.ErrForbidden), http.StatusForbidden},
 		{apperr.ErrInvalidInput, http.StatusBadRequest},
+		{apperr.ErrInvalidRelation, http.StatusBadRequest},
 		{errors.New("boom"), http.StatusInternalServerError},
 	}
 	for _, c := range cases {
@@ -321,5 +325,34 @@ func TestDocumentView_TenantLabelsInResponse(t *testing.T) {
 	}
 	if got["tenant_type"] != "shared" {
 		t.Errorf("tenant_type = %v, want shared", got["tenant_type"])
+	}
+}
+
+// A body over the size cap is 413, not the generic 400 "invalid body".
+func TestDecodeJSON_OversizeBodyIs413(t *testing.T) {
+	big := `{"email":"` + strings.Repeat("a", 200) + `"}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(big))
+	req.Body = http.MaxBytesReader(rec, req.Body, 64)
+	var dst struct {
+		Email string `json:"email"`
+	}
+	if decodeJSON(rec, req, &dst) {
+		t.Fatal("decodeJSON accepted an oversize body")
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize body = %d, want 413", rec.Code)
+	}
+}
+
+func TestDecodeJSON_MalformedBodyIs400(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{not json"))
+	var dst struct{}
+	if decodeJSON(rec, req, &dst) {
+		t.Fatal("decodeJSON accepted malformed JSON")
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed body = %d, want 400", rec.Code)
 	}
 }

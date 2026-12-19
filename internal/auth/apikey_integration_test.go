@@ -4,6 +4,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -83,8 +84,8 @@ func TestValidateKeyRealDB(t *testing.T) {
 	}
 
 	// Unknown hash: no matching row -> error.
-	if _, err := v.ValidateKey(ctx, "mmcp_this-key-was-never-issued"); err == nil {
-		t.Error("ValidateKey(unknown) = nil error, want error")
+	if _, err := v.ValidateKey(ctx, "mmcp_this-key-was-never-issued"); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("ValidateKey(unknown) = %v, want ErrInvalidKey", err)
 	}
 
 	// Revoke it, then the same plaintext must fail (revoked_at IS NULL filter).
@@ -92,8 +93,21 @@ func TestValidateKeyRealDB(t *testing.T) {
 		Update("revoked_at", time.Now()).Error; err != nil {
 		t.Fatalf("revoke key: %v", err)
 	}
-	if _, err := v.ValidateKey(ctx, plaintext); err == nil {
-		t.Error("ValidateKey(revoked) = nil error, want error")
+	if _, err := v.ValidateKey(ctx, plaintext); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("ValidateKey(revoked) = %v, want ErrInvalidKey", err)
+	}
+}
+
+// A lookup that fails for a reason other than "no such key" (here a canceled
+// context) is not ErrInvalidKey, so the middleware answers 500 instead of 401.
+func TestValidateKeyLookupFailureIsNotInvalidKey(t *testing.T) {
+	db := openAuthPG(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := NewAPIKeyValidator(db).ValidateKey(ctx, "mmcp_anything")
+	if err == nil || errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("ValidateKey(canceled ctx) = %v, want a non-ErrInvalidKey error", err)
 	}
 }
 

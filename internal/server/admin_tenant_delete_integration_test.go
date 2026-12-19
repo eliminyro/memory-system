@@ -59,7 +59,7 @@ func TestAdminAPI_DeleteTenant(t *testing.T) {
 	// The bootstrap/default tenant is protected.
 	rec = httptest.NewRecorder()
 	h.mux().ServeHTTP(rec, adminReq(t, adminCtx, http.MethodDelete, "/admin/tenants/"+models.BootstrapTenantID.String(), nil))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("delete bootstrap tenant = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("delete bootstrap tenant = %d, want 403 (%s)", rec.Code, rec.Body.String())
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 )
 
 const apiKeyPrefix = "mmcp_"
+
+// ErrInvalidKey means the key is unknown, revoked or expired. Any other
+// ValidateKey error is an infrastructure failure, not a bad credential.
+var ErrInvalidKey = errors.New("invalid or revoked API key")
 
 // GenerateAPIKey creates a new random API key.
 // Returns the plaintext key (to show once) and its SHA-256 hash (to store).

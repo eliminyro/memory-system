@@ -76,7 +76,7 @@ func TestSelfServiceToggleEditMatrix(t *testing.T) {
 	memberTU, err := svc.GrantTenantUser(adminCtx, "m-"+uuid.NewString()+"@example.com", shared.ID, models.TenantUserRoleMember)
 	require.NoError(t, err)
 	_, err = svc.UpdateMyTenantSettings(ctxFor(shared.ID, memberTU.ID.String()), bptrLocal(true), nil, false, nil, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "open: a plain member may NOT edit toggles (manager required)")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "open: a plain member may NOT edit toggles (manager required)")
 
 	openAdminTU, err := svc.GrantTenantUser(adminCtx, "oa-"+uuid.NewString()+"@example.com", shared.ID, models.TenantUserRoleAdmin)
 	require.NoError(t, err)
@@ -91,7 +91,7 @@ func TestSelfServiceToggleEditMatrix(t *testing.T) {
 	ownerTU, err := svc.GrantTenantUser(adminCtx, "o-"+uuid.NewString()+"@example.com", personal.ID, models.TenantUserRoleOwner)
 	require.NoError(t, err)
 	_, err = svc.UpdateMyTenantSettings(ctxFor(personal.ID, ownerTU.ID.String()), bptrLocal(true), nil, false, nil, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "admin_only: personal owner blocked from editing toggles")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "admin_only: personal owner blocked from editing toggles")
 
 	sysCtx := auth.WithTenantID(auth.WithLocalAdmin(context.Background()), personal.ID)
 	_, err = svc.UpdateMyTenantSettings(sysCtx, bptrLocal(true), nil, false, nil, nil)
@@ -110,7 +110,7 @@ func TestSelfServiceToggleEditMatrix(t *testing.T) {
 	memTU, err := svc.GrantTenantUser(adminCtx, "sm-"+uuid.NewString()+"@example.com", sharedLocked.ID, models.TenantUserRoleMember)
 	require.NoError(t, err)
 	_, err = svc.UpdateMyTenantSettings(ctxFor(sharedLocked.ID, memTU.ID.String()), bptrLocal(true), nil, false, nil, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "admin_only: a plain member is blocked")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "admin_only: a plain member is blocked")
 }
 
 // TestSelfServiceAPIKeyMatrix covers CreateAPIKey under the policy: open lets an
@@ -138,7 +138,7 @@ func TestSelfServiceAPIKeyMatrix(t *testing.T) {
 	_, err = svc.UpdateTenant(adminCtx, personal.ID, service.UpdateTenantFields{SelfServicePolicy: strPtr(models.SelfServicePolicyAdminOnly)})
 	require.NoError(t, err)
 	_, _, err = svc.CreateAPIKey(ownerCtx, personal.ID, "blocked", nil, nil)
-	require.ErrorIs(t, err, apperr.ErrInvalidInput, "admin_only: owner blocked from key creation")
+	require.ErrorIs(t, err, apperr.ErrForbidden, "admin_only: owner blocked from key creation")
 	_, akey, err := svc.CreateAPIKey(adminCtx, personal.ID, "admin", nil, nil)
 	require.NoError(t, err, "admin_only: a system admin may still create a key")
 	require.NotNil(t, akey)
