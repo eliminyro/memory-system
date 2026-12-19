@@ -13,61 +13,19 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestUserContextBridge_SetsTenantIDFromClaims(t *testing.T) {
-	w := &Wiring{}
-	tid := uuid.New()
-
-	var seenTenant uuid.UUID
-	var seenEmail string
-	inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		seenTenant = auth.TenantIDFromContext(r.Context())
-		seenEmail = auth.EmailFromContext(r.Context())
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
-	// Tenant + email come from the signed custom claims; sub is the user id.
-	ctx := context.WithValue(req.Context(), rs.ContextKey{}, jwt.Claims{
-		Subject: "user-id-1",
-		Extra:   map[string]any{"tenant_id": tid.String(), "email": "admin@example.com"},
-	})
-	req = req.WithContext(ctx)
-
-	w.UserContextBridge()(inner).ServeHTTP(httptest.NewRecorder(), req)
-
-	if seenTenant != tid {
-		t.Fatalf("tenant id: want %s, got %s", tid, seenTenant)
-	}
-	if seenEmail != "admin@example.com" {
-		t.Fatalf("email: want admin@example.com, got %q", seenEmail)
-	}
-}
-
+// A tenant_id claim without an email claim still sets the tenant, leaves the
+// email empty and resolves the subject from sub.
 func TestUserContextBridge_NoEmailExtraStillSetsTenant(t *testing.T) {
-	w := &Wiring{}
 	tid := uuid.New()
-
-	var seenTenant uuid.UUID
-	var seenEmail string
-	inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		seenTenant = auth.TenantIDFromContext(r.Context())
-		seenEmail = auth.EmailFromContext(r.Context())
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
-	// tenant_id claim present, no email claim — tenant must still be set.
-	ctx := context.WithValue(req.Context(), rs.ContextKey{}, jwt.Claims{
-		Subject: "user-id-1",
-		Extra:   map[string]any{"tenant_id": tid.String()},
-	})
-	req = req.WithContext(ctx)
-
-	w.UserContextBridge()(inner).ServeHTTP(httptest.NewRecorder(), req)
-
-	if seenTenant != tid {
-		t.Fatalf("tenant id: want %s, got %s", tid, seenTenant)
+	res := runBridge(t, "user-id-1", tid, "")
+	if res.tenant != tid {
+		t.Fatalf("tenant id: want %s, got %s", tid, res.tenant)
 	}
-	if seenEmail != "" {
-		t.Fatalf("email: want empty, got %q", seenEmail)
+	if res.email != "" {
+		t.Fatalf("email: want empty, got %q", res.email)
+	}
+	if !res.subjectOK || res.subject.ID != "user-id-1" {
+		t.Fatalf("subject = %+v (ok=%v), want id user-id-1", res.subject, res.subjectOK)
 	}
 }
 

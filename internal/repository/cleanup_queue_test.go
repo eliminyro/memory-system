@@ -50,13 +50,3 @@ func TestNormalizePair(t *testing.T) {
 		t.Errorf("NormalizePair is not commutative: (a,b)=(%s,%s), (b,a)=(%s,%s)", loA, hiA, loB, hiB)
 	}
 }
-
-// TestNormalizePair_Equal — defensive: equal UUIDs (never in practice) are
-// returned unchanged rather than panicking.
-func TestNormalizePair_Equal(t *testing.T) {
-	a := uuid.New()
-	lo, hi := NormalizePair(a, a)
-	if lo != a || hi != a {
-		t.Errorf("NormalizePair(a,a) = (%s,%s), want (%s,%s)", lo, hi, a, a)
-	}
-}

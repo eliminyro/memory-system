@@ -36,7 +36,7 @@ func TestAWSEmbedder_Titan(t *testing.T) {
 	assert.Equal(t, []float32{0.1, 0.2, 0.3}, v.Slice())
 
 	// Request must be Titan-shaped.
-	assert.Contains(t, string(stub.gotBody), "inputText")
+	assert.JSONEq(t, `{"inputText":"hello","dimensions":3,"normalize":true}`, string(stub.gotBody))
 }
 
 func TestAWSEmbedder_Cohere(t *testing.T) {
@@ -48,7 +48,7 @@ func TestAWSEmbedder_Cohere(t *testing.T) {
 	assert.Equal(t, []float32{0.4, 0.5}, v.Slice())
 
 	// Request must be Cohere-shaped.
-	assert.Contains(t, string(stub.gotBody), "input_type")
+	assert.JSONEq(t, `{"texts":["hello"],"input_type":"search_document"}`, string(stub.gotBody))
 }
 
 func TestAWSEmbedder_APIErrorReturnsSentinel(t *testing.T) {
@@ -93,10 +93,8 @@ func TestAWSEmbedder_MissingCredentials(t *testing.T) {
 
 func TestAWSEmbedder_ValidationErrors(t *testing.T) {
 	_, err := NewAWSEmbedder("", "amazon.titan-embed-text-v2:0", 1024)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "region")
+	require.EqualError(t, err, "aws: region is required")
 
 	_, err = NewAWSEmbedder("us-east-1", "", 1024)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "model")
+	require.EqualError(t, err, "aws: model is required")
 }

@@ -24,8 +24,12 @@ func TestRefreshStore_SaveAndGet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.TokenHash != "h0" || got.FamilyID != "fam0" || got.ClientID != "c" {
+	if got.TokenHash != "h0" || got.FamilyID != "fam0" || got.ClientID != "c" ||
+		got.UserID != "u" || got.Resource != "r" || got.Scope != "s" {
 		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+	if !got.ExpiresAt.Equal(exp) {
+		t.Fatalf("ExpiresAt = %v, want %v", got.ExpiresAt, exp)
 	}
 }
 

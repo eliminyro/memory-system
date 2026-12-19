@@ -38,7 +38,7 @@ func TestRotateAPIKey_HappyPath(t *testing.T) {
 	_, err = validator.ValidateKey(ctx, newPlain)
 	require.NoError(t, err, "new key must be valid after rotation")
 	_, err = validator.ValidateKey(ctx, oldPlain)
-	require.Error(t, err, "old key must be revoked after immediate rotation")
+	require.ErrorIs(t, err, auth.ErrInvalidKey, "old key must be revoked after immediate rotation")
 }
 
 // TestRotateAPIKey_RetireFailureRollsBack proves the F4 atomicity fix: when retiring

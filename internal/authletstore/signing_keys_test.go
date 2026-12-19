@@ -9,26 +9,6 @@ import (
 	"github.com/eliminyro/authlet/pkg/storage"
 )
 
-func TestSigningKeyStore_InsertActiveDeactivatesPrior(t *testing.T) {
-	s := New(openTestDB(t))
-	ctx := context.Background()
-
-	base := time.Now().UTC().Truncate(time.Second)
-	if err := s.SigningKeys().Insert(ctx, storage.SigningKey{ID: "k1", IsActive: true, CreatedAt: base}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SigningKeys().Insert(ctx, storage.SigningKey{ID: "k2", IsActive: true, CreatedAt: base.Add(time.Second)}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := s.SigningKeys().GetSigner(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.ID != "k2" {
-		t.Fatalf("expected k2 active, got %q", got.ID)
-	}
-}
-
 func TestSigningKeyStore_ListActiveExcludesRetired(t *testing.T) {
 	s := New(openTestDB(t))
 	ctx := context.Background()

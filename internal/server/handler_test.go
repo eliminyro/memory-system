@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/eliminyro/memory-system/internal/version"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,6 @@ import (
 	"github.com/eliminyro/memory-system/internal/authz"
 	"github.com/eliminyro/memory-system/internal/authzseed"
 	"github.com/eliminyro/memory-system/internal/service"
-	"github.com/eliminyro/memory-system/internal/version"
 )
 
 func TestHealthHandler(t *testing.T) {
@@ -191,10 +191,7 @@ func TestVersionHandler(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("response is not valid JSON: %v", err)
 	}
-	if body["version"] != version.Version {
-		t.Fatalf("version = %q, want %q", body["version"], version.Version)
-	}
-	if body["commit"] != version.Commit {
-		t.Fatalf("commit = %q, want %q", body["commit"], version.Commit)
+	if body["version"] != version.Version || body["commit"] != version.Commit {
+		t.Errorf("body = %v, want version %q commit %q", body, version.Version, version.Commit)
 	}
 }

@@ -110,75 +110,54 @@ func TestRelationalImportEnqueue_NonManagerForbidden(t *testing.T) {
 	}
 }
 
-// TestRelationalImportStatus_SysAdminAnyTenant / _ManagerOfTarget /
-// _NonManagerForbidden mirror the enqueue cases for GET /api/import/{id}: the
-// same CanManageTenant/IsAdmin gate governs read access to a tenant's import
-// jobs (design.md §8).
-func TestRelationalImportStatus_SysAdminAnyTenant(t *testing.T) {
-	store := authz.NewMemoryStore()
-	svc := newImportAuthzSvc(store)
-	target := uuid.New()
-	jobID := uuid.New()
-	fake := &fakeImportJobs{getJob: &models.ImportJob{ID: jobID, TenantID: target, Status: models.ImportJobStatusRunning}}
-	h := &apiHandler{memory: svc, importJobs: fake}
-
-	req := httptest.NewRequest(http.MethodGet, "/import/"+jobID.String()+"?tenant_id="+target.String(), nil)
-	req.SetPathValue("id", jobID.String())
-	req = req.WithContext(auth.WithLocalAdmin(req.Context()))
-	rec := httptest.NewRecorder()
-
-	h.importStatus(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+// TestRelationalImportStatus mirrors the enqueue cases for GET /api/import/{id}:
+// the same CanManageTenant/IsAdmin gate governs read access to a tenant's
+// import jobs (design.md §8).
+func TestRelationalImportStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		// caller returns the request context and seeds any tuples for the target.
+		caller     func(t *testing.T, ctx context.Context, store authz.Store, target uuid.UUID) context.Context
+		wantStatus int
+	}{
+		{"sys admin any tenant", func(_ *testing.T, ctx context.Context, _ authz.Store, _ uuid.UUID) context.Context {
+			return auth.WithLocalAdmin(ctx)
+		}, http.StatusOK},
+		{"manager of target", func(t *testing.T, ctx context.Context, store authz.Store, target uuid.UUID) context.Context {
+			subj := "mgr-" + uuid.NewString()
+			if err := store.Write(context.Background(), authzseed.TenantManager(target, subj)); err != nil {
+				t.Fatalf("seed manager tuple: %v", err)
+			}
+			return auth.WithSubject(ctx, auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
+		}, http.StatusOK},
+		{"non-manager forbidden", func(t *testing.T, ctx context.Context, store authz.Store, target uuid.UUID) context.Context {
+			subj := "mem-" + uuid.NewString()
+			if err := store.Write(context.Background(), authzseed.TenantMember(target, subj)); err != nil {
+				t.Fatalf("seed member tuple: %v", err)
+			}
+			return auth.WithSubject(ctx, auth.Subject{Type: auth.SubjectTypeUser, ID: subj})
+		}, http.StatusForbidden},
 	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := authz.NewMemoryStore()
+			svc := newImportAuthzSvc(store)
+			target := uuid.New()
+			jobID := uuid.New()
+			fake := &fakeImportJobs{getJob: &models.ImportJob{ID: jobID, TenantID: target, Status: models.ImportJobStatusRunning}}
+			h := &apiHandler{memory: svc, importJobs: fake}
 
-func TestRelationalImportStatus_ManagerOfTarget(t *testing.T) {
-	store := authz.NewMemoryStore()
-	svc := newImportAuthzSvc(store)
-	target := uuid.New()
-	jobID := uuid.New()
-	subj := "mgr-" + uuid.NewString()
-	if err := store.Write(context.Background(), authzseed.TenantManager(target, subj)); err != nil {
-		t.Fatalf("seed manager tuple: %v", err)
-	}
-	fake := &fakeImportJobs{getJob: &models.ImportJob{ID: jobID, TenantID: target, Status: models.ImportJobStatusRunning}}
-	h := &apiHandler{memory: svc, importJobs: fake}
+			req := httptest.NewRequest(http.MethodGet, "/import/"+jobID.String()+"?tenant_id="+target.String(), nil)
+			req.SetPathValue("id", jobID.String())
+			req = req.WithContext(tt.caller(t, req.Context(), store, target))
+			rec := httptest.NewRecorder()
 
-	req := httptest.NewRequest(http.MethodGet, "/import/"+jobID.String()+"?tenant_id="+target.String(), nil)
-	req.SetPathValue("id", jobID.String())
-	req = req.WithContext(auth.WithSubject(req.Context(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj}))
-	rec := httptest.NewRecorder()
+			h.importStatus(rec, req)
 
-	h.importStatus(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestRelationalImportStatus_NonManagerForbidden(t *testing.T) {
-	store := authz.NewMemoryStore()
-	svc := newImportAuthzSvc(store)
-	target := uuid.New()
-	jobID := uuid.New()
-	subj := "mem-" + uuid.NewString()
-	if err := store.Write(context.Background(), authzseed.TenantMember(target, subj)); err != nil {
-		t.Fatalf("seed member tuple: %v", err)
-	}
-	fake := &fakeImportJobs{getJob: &models.ImportJob{ID: jobID, TenantID: target, Status: models.ImportJobStatusRunning}}
-	h := &apiHandler{memory: svc, importJobs: fake}
-
-	req := httptest.NewRequest(http.MethodGet, "/import/"+jobID.String()+"?tenant_id="+target.String(), nil)
-	req.SetPathValue("id", jobID.String())
-	req = req.WithContext(auth.WithSubject(req.Context(), auth.Subject{Type: auth.SubjectTypeUser, ID: subj}))
-	rec := httptest.NewRecorder()
-
-	h.importStatus(rec, req)
-
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.wantStatus, rec.Body.String())
+			}
+		})
 	}
 }
 

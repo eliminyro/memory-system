@@ -35,46 +35,31 @@ func markerMW(label string) func(http.Handler) http.Handler {
 	}
 }
 
-func TestDualAuth_BearerJWT_RoutedToBearerMW(t *testing.T) {
-	w := &Wiring{BearerMW: markerMW("bearer")}
-	mw := w.DualAuth(markerMW("legacy"))
-	h := mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if got := rec.Header().Get("X-Path"); got != "bearer" {
-		t.Fatalf("X-Path = %q, want bearer", got)
+func TestDualAuth_Routing(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string // Authorization header; empty means none
+		want   string
+	}{
+		{"bearer JWT", "Bearer aaa.bbb.ccc", "bearer"},
+		{"opaque bearer", "Bearer memory_apikey_xyz", "legacy"},
+		{"no auth header", "", "legacy"},
 	}
-}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := &Wiring{BearerMW: markerMW("bearer")}
+			h := w.DualAuth(markerMW("legacy"))(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
-func TestDualAuth_OpaqueBearer_RoutedToLegacy(t *testing.T) {
-	w := &Wiring{BearerMW: markerMW("bearer")}
-	mw := w.DualAuth(markerMW("legacy"))
-	h := mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			if c.header != "" {
+				req.Header.Set("Authorization", c.header)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer memory_apikey_xyz")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if got := rec.Header().Get("X-Path"); got != "legacy" {
-		t.Fatalf("X-Path = %q, want legacy", got)
-	}
-}
-
-func TestDualAuth_NoAuthHeader_RoutedToLegacy(t *testing.T) {
-	w := &Wiring{BearerMW: markerMW("bearer")}
-	mw := w.DualAuth(markerMW("legacy"))
-	h := mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if got := rec.Header().Get("X-Path"); got != "legacy" {
-		t.Fatalf("X-Path = %q, want legacy", got)
+			if got := rec.Header().Get("X-Path"); got != c.want {
+				t.Fatalf("X-Path = %q, want %q", got, c.want)
+			}
+		})
 	}
 }

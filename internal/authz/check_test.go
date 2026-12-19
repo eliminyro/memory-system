@@ -185,12 +185,17 @@ func TestCheck_CycleSafety(t *testing.T) {
 // TestCheck_UnknownRelation confirms an undefined relation is a distinguishable error, not a silent allow.
 func TestCheck_UnknownRelation(t *testing.T) {
 	e := NewEngine(NewMemoryStore())
-	got, err := e.Check(context.Background(), TypeDocument, "d1", "owner", TypeUser, "alice")
-	if got {
-		t.Error("unknown relation granted; want deny")
-	}
-	if !errors.Is(err, ErrUnknownRelation) {
-		t.Errorf("want ErrUnknownRelation, got %v", err)
+	for _, c := range []struct{ objType, relation string }{
+		{TypeDocument, "owner"},
+		{"group", RelMember},
+	} {
+		got, err := e.Check(context.Background(), c.objType, "d1", c.relation, TypeUser, "alice")
+		if got {
+			t.Errorf("%s#%s granted; want deny", c.objType, c.relation)
+		}
+		if !errors.Is(err, ErrUnknownRelation) {
+			t.Errorf("%s#%s: want ErrUnknownRelation, got %v", c.objType, c.relation, err)
+		}
 	}
 }
 

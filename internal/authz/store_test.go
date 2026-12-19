@@ -54,55 +54,54 @@ func TestMemoryStore_Delete(t *testing.T) {
 	}
 }
 
-func TestMemoryStore_ReadByObjectRelation(t *testing.T) {
+func TestMemoryStore_ReadFilters(t *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryStore()
-	_ = s.Write(ctx, tup(TypeTenant, "t1", RelMember, TypeUser, "alice", ""))
-	_ = s.Write(ctx, tup(TypeTenant, "t1", RelMember, TypeUser, "bob", ""))
-	_ = s.Write(ctx, tup(TypeTenant, "t1", RelAdmin, TypeUser, "carol", ""))
-	_ = s.Write(ctx, tup(TypeTenant, "t2", RelMember, TypeUser, "dave", ""))
-
-	got, err := s.ReadByObjectRelation(ctx, TypeTenant, "t1", RelMember)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("got %d tuples, want 2: %+v", len(got), got)
-	}
-	for _, g := range got {
-		if g.ObjectID != "t1" || g.Relation != RelMember {
-			t.Errorf("unexpected tuple in result: %+v", g)
+	t1Alice := tup(TypeTenant, "t1", RelMember, TypeUser, "alice", "")
+	t1Bob := tup(TypeTenant, "t1", RelMember, TypeUser, "bob", "")
+	t1Carol := tup(TypeTenant, "t1", RelAdmin, TypeUser, "carol", "")
+	t2Dave := tup(TypeTenant, "t2", RelMember, TypeUser, "dave", "")
+	d9Alice := tup(TypeDocument, "d9", RelViewer, TypeUser, "alice", "")
+	d1Userset := tup(TypeDocument, "d1", RelViewer, TypeTenant, "t1", RelMember)
+	for _, tp := range []Tuple{t1Alice, t1Bob, t1Carol, t2Dave, d9Alice, d1Userset} {
+		if err := s.Write(ctx, tp); err != nil {
+			t.Fatal(err)
 		}
 	}
-}
 
-func TestMemoryStore_ReadBySubject(t *testing.T) {
-	ctx := context.Background()
-	s := NewMemoryStore()
-	_ = s.Write(ctx, tup(TypeTenant, "t1", RelMember, TypeUser, "alice", ""))
-	_ = s.Write(ctx, tup(TypeDocument, "d9", RelViewer, TypeUser, "alice", ""))
-	_ = s.Write(ctx, tup(TypeTenant, "t2", RelMember, TypeUser, "bob", ""))
-
-	got, err := s.ReadBySubject(ctx, TypeUser, "alice")
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name string
+		read func() ([]Tuple, error)
+		want []Tuple
+	}{
+		{"by object relation", func() ([]Tuple, error) {
+			return s.ReadByObjectRelation(ctx, TypeTenant, "t1", RelMember)
+		}, []Tuple{t1Alice, t1Bob}},
+		{"by subject", func() ([]Tuple, error) {
+			return s.ReadBySubject(ctx, TypeUser, "alice")
+		}, []Tuple{t1Alice, d9Alice}},
+		{"by userset subject", func() ([]Tuple, error) {
+			return s.ReadBySubject(ctx, TypeTenant, "t1")
+		}, []Tuple{d1Userset}},
 	}
-	if len(got) != 2 {
-		t.Fatalf("got %d tuples for alice, want 2: %+v", len(got), got)
-	}
-}
-
-func TestMemoryStore_ReadBySubject_Userset(t *testing.T) {
-	ctx := context.Background()
-	s := NewMemoryStore()
-	// A userset subject: document:d1#viewer @ tenant:t1#member.
-	_ = s.Write(ctx, tup(TypeDocument, "d1", RelViewer, TypeTenant, "t1", RelMember))
-
-	got, err := s.ReadBySubject(ctx, TypeTenant, "t1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].SubjectRelation != RelMember {
-		t.Fatalf("userset subject not returned correctly: %+v", got)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := c.read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(c.want) {
+				t.Fatalf("got %d tuples, want %d: %+v", len(got), len(c.want), got)
+			}
+			have := map[Tuple]bool{}
+			for _, g := range got {
+				have[g] = true
+			}
+			for _, w := range c.want {
+				if !have[w] {
+					t.Errorf("missing tuple %+v in %+v", w, got)
+				}
+			}
+		})
 	}
 }

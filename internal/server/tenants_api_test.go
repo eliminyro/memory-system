@@ -19,12 +19,15 @@ import (
 // stubTenantSvc stands in for MemoryService in the tenant list/create handler
 // unit tests (mirrors fakeImportJobs). ListTenantsByType reproduces the service
 // contract in memory — type validation, the admin-vs-managed authz shape, and
-// the type + q (name substring OR exact UUID) filter — so the enumerated
+// the type filter (the q filter is the service's, tested there) — so the enumerated
 // design.md §5 scenarios can be driven through the real handler without a
 // database. CreateTenant records what the handler forwarded.
 type stubTenantSvc struct {
 	admin bool
 	all   []stubTenantEntry
+
+	// ListTenantsByType capture.
+	gotType, gotQ string
 
 	// CreateTenant capture.
 	createName       string
@@ -42,15 +45,13 @@ func (s *stubTenantSvc) ListTenantsByType(_ context.Context, tenantType, q strin
 	if tenantType != "" && !models.IsValidTenantType(tenantType) {
 		return nil, fmt.Errorf("%w: tenant type must be personal or shared", apperr.ErrInvalidInput)
 	}
+	s.gotType, s.gotQ = tenantType, q
 	var out []service.TenantAccess
 	for _, e := range s.all {
 		if !s.admin && !e.managed {
 			continue
 		}
 		if tenantType != "" && e.access.Tenant.Type != tenantType {
-			continue
-		}
-		if q != "" && !tenantMatchesQ(e.access.Tenant, q) {
 			continue
 		}
 		out = append(out, e.access)
@@ -71,13 +72,6 @@ func (s *stubTenantSvc) CreateTenant(_ context.Context, name, ownerEmail string,
 		typ = tenantType[0]
 	}
 	return &models.Tenant{ID: uuid.New(), Name: name, Type: typ}, nil
-}
-
-func tenantMatchesQ(t models.Tenant, q string) bool {
-	if strings.Contains(strings.ToLower(t.Name), strings.ToLower(q)) {
-		return true
-	}
-	return t.ID.String() == q
 }
 
 // tenantUniverse is a fixed 3-tenant fixture: two shared (one the caller only
@@ -132,21 +126,17 @@ func TestListTenants_ManagerSeesOnlyManaged(t *testing.T) {
 	}
 }
 
-func TestListTenants_QueryNarrowsByNameSubstring(t *testing.T) {
-	entries, _, betaID, _ := tenantUniverse()
-	rec := doListTenants(&stubTenantSvc{admin: true, all: entries}, "?q=beta")
-	items := decodeTenantItems(t, rec)
-	if len(items) != 1 || items[0].ID != betaID {
-		t.Fatalf("q=beta got %+v, want only Beta %s", items, betaID)
+// The handler hands the type and q query params to the service unchanged; the
+// matching itself is the service's job.
+func TestListTenants_ForwardsTypeAndQuery(t *testing.T) {
+	entries, _, _, _ := tenantUniverse()
+	svc := &stubTenantSvc{admin: true, all: entries}
+	rec := doListTenants(svc, "?type=shared&q=beta")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
 	}
-}
-
-func TestListTenants_QueryNarrowsByExactUUID(t *testing.T) {
-	entries, acmeID, _, _ := tenantUniverse()
-	rec := doListTenants(&stubTenantSvc{admin: true, all: entries}, "?q="+acmeID.String())
-	items := decodeTenantItems(t, rec)
-	if len(items) != 1 || items[0].ID != acmeID {
-		t.Fatalf("q=<acmeID> got %+v, want only Acme %s", items, acmeID)
+	if svc.gotType != "shared" || svc.gotQ != "beta" {
+		t.Errorf("service got type=%q q=%q, want shared/beta", svc.gotType, svc.gotQ)
 	}
 }
 
@@ -163,7 +153,7 @@ func TestListTenants_BadTypeIs400(t *testing.T) {
 // adminOnly).
 func TestListTenants_ProjectionOmitsSettings(t *testing.T) {
 	entries, _, _, _ := tenantUniverse()
-	rec := doListTenants(&stubTenantSvc{admin: true, all: entries}, "?q=Acme")
+	rec := doListTenants(&stubTenantSvc{admin: true, all: entries[:1]}, "")
 	var raw []map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("response not JSON: %v", err)
@@ -243,18 +233,19 @@ func TestCreateTenant_PersonalRequiresOwnerEmail(t *testing.T) {
 	}
 }
 
-// An invalid type surfaces as 400 (the service's ErrInvalidInput mapped by
-// writeErr).
-func TestCreateTenant_InvalidTypeIs400(t *testing.T) {
-	rec := doCreateTenant(&stubTenantSvc{}, `{"name":"t","type":"bogus"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 for an invalid type (%s)", rec.Code, rec.Body.String())
+// Bad input to create is 400: an invalid type (the service's ErrInvalidInput
+// mapped by writeErr) or an undecodable body.
+func TestCreateTenant_BadInputIs400(t *testing.T) {
+	tests := []struct{ name, body string }{
+		{"invalid type", `{"name":"t","type":"bogus"}`},
+		{"malformed body", `not json`},
 	}
-}
-
-func TestCreateTenant_InvalidBodyIs400(t *testing.T) {
-	rec := doCreateTenant(&stubTenantSvc{}, `not json`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 for a malformed body", rec.Code)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := doCreateTenant(&stubTenantSvc{}, tt.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (%s)", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

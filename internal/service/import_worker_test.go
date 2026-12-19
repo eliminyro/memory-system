@@ -78,8 +78,8 @@ func TestZipDocSource_EmitsMarkdownOnly(t *testing.T) {
 }
 
 func TestZipDocSource_InvalidArchive(t *testing.T) {
-	if _, _, err := zipDocSource([]byte("definitely not a zip")); err == nil {
-		t.Fatal("expected error for non-zip bytes, got nil")
+	if _, _, err := zipDocSource([]byte("definitely not a zip")); !errors.Is(err, zip.ErrFormat) {
+		t.Fatalf("err = %v, want zip.ErrFormat", err)
 	}
 }
 
@@ -292,8 +292,8 @@ func TestImportWorker_ProcessBadArchiveFails(t *testing.T) {
 	if len(q.finishes) != 1 || q.finishes[0].status != models.ImportJobStatusFailed {
 		t.Fatalf("finishes = %+v, want one failed", q.finishes)
 	}
-	if q.finishes[0].errMsg == "" {
-		t.Error("failed finish should carry the archive error")
+	if got, want := q.finishes[0].errMsg, "open archive: zip: not a valid zip file"; got != want {
+		t.Errorf("errMsg = %q, want %q", got, want)
 	}
 }
 

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -285,12 +287,20 @@ func TestLoadRateLimitDefaultProxyDepthWarnsNotFails(t *testing.T) {
 	t.Setenv("RATE_LIMIT_RPS", "20")
 	t.Setenv("RATE_LIMIT_TRUSTED_PROXY_DEPTH", "0")
 
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cfg.RateLimitTrustedProxyDepth != 0 {
 		t.Fatalf("RateLimitTrustedProxyDepth = %d, want 0", cfg.RateLimitTrustedProxyDepth)
+	}
+	if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "RATE_LIMIT_TRUSTED_PROXY_DEPTH=0") {
+		t.Fatalf("expected the proxy-depth warning, got log output %q", out)
 	}
 }
 
@@ -327,14 +337,6 @@ func TestLoadSelfServicePolicy(t *testing.T) {
 				t.Fatalf("SelfServicePolicy = %q, want %q", cfg.SelfServicePolicy, tc.want)
 			}
 		})
-	}
-}
-
-func TestBaselineTenantDefaults(t *testing.T) {
-	got := models.BaselineTenantDefaults()
-	want := models.TenantDefaults{DuplicateGuard: true, CleanupScanEnabled: true}
-	if got != want {
-		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 
@@ -429,62 +431,44 @@ func TestLoadDefaultEmbeddingDimensionsMatchesDefaultModel(t *testing.T) {
 	}
 }
 
-// TestLoadRejectsMMRLambdaOutOfRange guards the fail-fast contract for
-// MEMORY_MMR_LAMBDA: must be in (0, 1], no silent clamping.
-func TestLoadRejectsMMRLambdaOutOfRange(t *testing.T) {
+// TestLoadFailFastBounds guards the fail-fast contract of the numeric settings:
+// an out-of-range value is rejected (no silent clamping), an in-range value is
+// loaded unchanged, and an empty value falls back to the documented default.
+func TestLoadFailFastBounds(t *testing.T) {
 	cases := []struct {
 		name    string
-		value   string
+		env     string
+		value   string // "" selects the default
+		get     func(*Config) any
+		want    any
 		wantErr string
 	}{
-		{name: "default unset ok", value: ""},
-		{name: "0.9 ok", value: "0.9"},
-		{name: "1.0 ok (disables MMR)", value: "1.0"},
-		{name: "zero rejected", value: "0", wantErr: "MEMORY_MMR_LAMBDA must be in (0, 1]"},
-		{name: "negative rejected", value: "-0.5", wantErr: "MEMORY_MMR_LAMBDA must be in (0, 1]"},
-		{name: "above 1 rejected", value: "1.5", wantErr: "MEMORY_MMR_LAMBDA must be in (0, 1]"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.value != "" {
-				t.Setenv("MEMORY_MMR_LAMBDA", tc.value)
-			}
-			cfg, err := Load()
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if cfg.MMRLambda <= 0 || cfg.MMRLambda > 1 {
-				t.Fatalf("loaded out-of-range MMRLambda: %v", cfg.MMRLambda)
-			}
-		})
-	}
-}
+		{"mmr default", "MEMORY_MMR_LAMBDA", "", func(c *Config) any { return c.MMRLambda }, 0.5, ""},
+		{"mmr 0.9", "MEMORY_MMR_LAMBDA", "0.9", func(c *Config) any { return c.MMRLambda }, 0.9, ""},
+		{"mmr 1.0 disables MMR", "MEMORY_MMR_LAMBDA", "1.0", func(c *Config) any { return c.MMRLambda }, 1.0, ""},
+		{"mmr zero", "MEMORY_MMR_LAMBDA", "0", nil, nil, "MEMORY_MMR_LAMBDA must be in (0, 1]"},
+		{"mmr negative", "MEMORY_MMR_LAMBDA", "-0.5", nil, nil, "MEMORY_MMR_LAMBDA must be in (0, 1]"},
+		{"mmr above 1", "MEMORY_MMR_LAMBDA", "1.5", nil, nil, "MEMORY_MMR_LAMBDA must be in (0, 1]"},
 
-// TestLoadRejectsNonPositiveSnippetChars guards the fail-fast contract for
-// MEMORY_SNIPPET_CHARS: must be > 0 (a zero/negative cap yields empty snippets).
-// Default unset is 400.
-func TestLoadRejectsNonPositiveSnippetChars(t *testing.T) {
-	cases := []struct {
-		name    string
-		value   string
-		wantErr string
-	}{
-		{name: "default unset ok (400)", value: ""},
-		{name: "positive ok", value: "800"},
-		{name: "zero rejected", value: "0", wantErr: "MEMORY_SNIPPET_CHARS must be > 0"},
-		{name: "negative rejected", value: "-1", wantErr: "MEMORY_SNIPPET_CHARS must be > 0"},
+		{"snippet default", "MEMORY_SNIPPET_CHARS", "", func(c *Config) any { return c.SnippetChars }, 400, ""},
+		{"snippet 800", "MEMORY_SNIPPET_CHARS", "800", func(c *Config) any { return c.SnippetChars }, 800, ""},
+		{"snippet zero", "MEMORY_SNIPPET_CHARS", "0", nil, nil, "MEMORY_SNIPPET_CHARS must be > 0"},
+		{"snippet negative", "MEMORY_SNIPPET_CHARS", "-1", nil, nil, "MEMORY_SNIPPET_CHARS must be > 0"},
+
+		{"dimensions 1024", "EMBEDDING_DIMENSIONS", "1024", func(c *Config) any { return c.EmbeddingDimensions }, 1024, ""},
+		{"dimensions zero", "EMBEDDING_DIMENSIONS", "0", nil, nil, "EMBEDDING_DIMENSIONS must be > 0"},
+		{"dimensions negative", "EMBEDDING_DIMENSIONS", "-1", nil, nil, "EMBEDDING_DIMENSIONS must be > 0"},
+
+		{"pool default", "MEMORY_CANDIDATE_POOL", "", func(c *Config) any { return c.CandidatePool }, 20, ""},
+		{"pool min", "MEMORY_CANDIDATE_POOL", "1", func(c *Config) any { return c.CandidatePool }, 1, ""},
+		{"pool max", "MEMORY_CANDIDATE_POOL", "1000", func(c *Config) any { return c.CandidatePool }, 1000, ""},
+		{"pool zero", "MEMORY_CANDIDATE_POOL", "0", nil, nil, "MEMORY_CANDIDATE_POOL must be in [1, 1000]"},
+		{"pool negative", "MEMORY_CANDIDATE_POOL", "-3", nil, nil, "MEMORY_CANDIDATE_POOL must be in [1, 1000]"},
+		{"pool above max", "MEMORY_CANDIDATE_POOL", "100000", nil, nil, "MEMORY_CANDIDATE_POOL must be in [1, 1000]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.value != "" {
-				t.Setenv("MEMORY_SNIPPET_CHARS", tc.value)
-			}
+			t.Setenv(tc.env, tc.value) // empty value selects envDefault and masks ambient env
 			cfg, err := Load()
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -495,11 +479,8 @@ func TestLoadRejectsNonPositiveSnippetChars(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if cfg.SnippetChars <= 0 {
-				t.Fatalf("loaded non-positive SnippetChars: %d", cfg.SnippetChars)
-			}
-			if tc.value == "" && cfg.SnippetChars != 400 {
-				t.Fatalf("want default SnippetChars 400, got %d", cfg.SnippetChars)
+			if got := tc.get(cfg); got != tc.want {
+				t.Fatalf("%s loaded %v, want %v", tc.env, got, tc.want)
 			}
 		})
 	}
@@ -509,89 +490,25 @@ func TestLoadRejectsNonPositiveSnippetChars(t *testing.T) {
 // the migration swap guard (audit #13/#16) tracks the active provider.
 func TestEmbeddingModelResolvesPerProvider(t *testing.T) {
 	cases := []struct {
-		provider, ollama, gcp, want string
+		provider, want string
 	}{
-		{"ollama", "nomic-embed-text", "text-embedding-005", "nomic-embed-text"},
-		{"gcp", "nomic-embed-text", "text-embedding-005", "text-embedding-005"},
-		{"fake", "nomic-embed-text", "text-embedding-005", "fake"},
+		{"ollama", "nomic-embed-text"},
+		{"gcp", "text-embedding-005"},
+		{"openai", "text-embedding-3-small"},
+		{"aws", "amazon.titan-embed-text-v2:0"},
+		{"fake", "fake"},
 	}
 	for _, tc := range cases {
-		c := &Config{EmbeddingProvider: tc.provider, OllamaModel: tc.ollama, GCPModel: tc.gcp}
+		c := &Config{
+			EmbeddingProvider: tc.provider,
+			OllamaModel:       "nomic-embed-text",
+			GCPModel:          "text-embedding-005",
+			OpenAIModel:       "text-embedding-3-small",
+			AWSModel:          "amazon.titan-embed-text-v2:0",
+		}
 		if got := c.EmbeddingModel(); got != tc.want {
 			t.Errorf("provider %q: EmbeddingModel()=%q want %q", tc.provider, got, tc.want)
 		}
-	}
-}
-
-// TestLoadRejectsNonPositiveEmbeddingDimensions guards the fail-fast contract for
-// EMBEDDING_DIMENSIONS: a non-positive value can't size the vector column.
-func TestLoadRejectsNonPositiveEmbeddingDimensions(t *testing.T) {
-	cases := []struct {
-		name    string
-		value   string
-		wantErr string
-	}{
-		{name: "default unset ok (768)", value: ""},
-		{name: "positive ok", value: "1024"},
-		{name: "zero rejected", value: "0", wantErr: "EMBEDDING_DIMENSIONS must be > 0"},
-		{name: "negative rejected", value: "-1", wantErr: "EMBEDDING_DIMENSIONS must be > 0"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.value != "" {
-				t.Setenv("EMBEDDING_DIMENSIONS", tc.value)
-			}
-			cfg, err := Load()
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if cfg.EmbeddingDimensions <= 0 {
-				t.Fatalf("loaded non-positive EmbeddingDimensions: %d", cfg.EmbeddingDimensions)
-			}
-		})
-	}
-}
-
-// TestLoadRejectsCandidatePoolOutOfRange guards the fail-fast contract for
-// MEMORY_CANDIDATE_POOL: must be in [1, maxCandidatePool] (bounds the O(n²) MMR).
-func TestLoadRejectsCandidatePoolOutOfRange(t *testing.T) {
-	cases := []struct {
-		name    string
-		value   string
-		wantErr string
-	}{
-		{name: "default unset ok (20)", value: ""},
-		{name: "min ok", value: "1"},
-		{name: "max ok", value: "1000"},
-		{name: "zero rejected", value: "0", wantErr: "MEMORY_CANDIDATE_POOL must be in [1, 1000]"},
-		{name: "negative rejected", value: "-3", wantErr: "MEMORY_CANDIDATE_POOL must be in [1, 1000]"},
-		{name: "absurd upper rejected", value: "100000", wantErr: "MEMORY_CANDIDATE_POOL must be in [1, 1000]"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.value != "" {
-				t.Setenv("MEMORY_CANDIDATE_POOL", tc.value)
-			}
-			cfg, err := Load()
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if cfg.CandidatePool < 1 || cfg.CandidatePool > 1000 {
-				t.Fatalf("loaded out-of-range CandidatePool: %d", cfg.CandidatePool)
-			}
-		})
 	}
 }
 

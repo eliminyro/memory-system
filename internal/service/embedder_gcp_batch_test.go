@@ -110,5 +110,6 @@ func TestGCPPredictNoRetryOn400(t *testing.T) {
 
 	_, err := e.Embed(context.Background(), "v1")
 	require.ErrorIs(t, err, ErrEmbeddingUnavailable)
+	require.NotContains(t, err.Error(), "boom", "upstream body must not leak")
 	require.Equal(t, 1, rt.calls)
 }

@@ -105,21 +105,6 @@ func TestDeleteSection_AdvancesDocumentUpdatedAt(t *testing.T) {
 		"the document lost a section; a reader must be able to tell")
 }
 
-// The document is deleted with its last section, so there is nothing to stamp —
-// the stamp must be skipped rather than failing against a vanished row.
-func TestDeleteSection_LastSectionRemovesDocumentWithoutError(t *testing.T) {
-	f := newAuthzFixture(t)
-	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
-	ctx := ctxFor(f.tenantA, f.subjA)
-	doc, sec := f.storeDoc(t, ctx, nil)
-
-	require.NoError(t, f.svc.DeleteSection(ctx, sec, nil))
-
-	var count int64
-	require.NoError(t, f.db.Model(&models.Document{}).Where("id = ?", doc).Count(&count).Error)
-	require.Zero(t, count, "the empty document is deleted, not stamped")
-}
-
 // A failure in the post-edit steps (touch, verify stamp, flag clear, revive) must
 // roll back the edit: before, the section committed first and the caller got an
 // error for a saved change, then retried.

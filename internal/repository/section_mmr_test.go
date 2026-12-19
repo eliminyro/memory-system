@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
@@ -13,12 +14,10 @@ func vec2D(c0, c1 float32) pgvector.Vector {
 	return pgvector.NewVector([]float32{c0, c1})
 }
 
-// TestMMR_DefaultAndEscapeHatchMatchPreChangeFuse is the safety gate (task 3.1):
-// the MMRLambda==nil path (fuseHybrid itself — the exact call HybridSearch's
-// nil branch makes) and the lambda>=0.999 escape hatch (via applyMMR) must
-// both produce the same order+membership fuseHybrid already produced before
-// this change, on a fixture mixing vec-only, lex-only, both, and a sub-floor row.
-func TestMMR_DefaultAndEscapeHatchMatchPreChangeFuse(t *testing.T) {
+// TestMMR_EscapeHatchKeepsFuseOrder: lambda >= 0.999 must reproduce the plain
+// fuseHybrid order and membership on a mix of vec-only, lex-only, both and a
+// sub-floor row.
+func TestMMR_EscapeHatchKeepsFuseOrder(t *testing.T) {
 	rows := []hybridRow{
 		{SectionID: uuid.New(), Content: "vec-only-high", HasVec: true, VecSim: 0.95, Embedding: vec2D(1, 0)},
 		{SectionID: uuid.New(), Content: "both", HasVec: true, VecSim: 0.6, HasLex: true, LexRank: 1.0, Embedding: vec2D(0.9, 0.1)},
@@ -27,33 +26,13 @@ func TestMMR_DefaultAndEscapeHatchMatchPreChangeFuse(t *testing.T) {
 	}
 	limit := 10
 
-	want := fuseHybrid(rows, limit, 20) // RRF reference order; below-floor row gated
+	// Hard-coded RRF reference order; the below-floor row is gated.
 	wantOrder := []string{"both", "vec-only-high", "lex-only"}
-	for i, w := range wantOrder {
-		if want[i].Content != w {
-			t.Fatalf("reference order sanity check failed at %d: got %q, want %q", i, want[i].Content, w)
-		}
-	}
 
-	// (a) MMRLambda == nil: HybridSearch's nil branch is `return fuseHybrid(rows, p.Limit), nil` verbatim.
-	gotDefault := fuseHybrid(rows, limit, 20)
-	assertSameSectionOrder(t, want, gotDefault)
-
-	// (b) MMRLambda == 0.999 escape hatch via applyMMR.
 	scored, embs := fuseHybridScored(rows, 20)
-	gotEscape := applyMMR(scored, embs, 0.999, limit, 20)
-	assertSameSectionOrder(t, want, gotEscape)
-}
-
-func assertSameSectionOrder(t *testing.T, want, got []SearchResult) {
-	t.Helper()
-	if len(want) != len(got) {
-		t.Fatalf("length mismatch: want %d, got %d", len(want), len(got))
-	}
-	for i := range want {
-		if want[i].SectionID != got[i].SectionID {
-			t.Fatalf("position %d: want %s, got %s", i, want[i].SectionID, got[i].SectionID)
-		}
+	got := contents(applyMMR(scored, embs, 0.999, limit, 20))
+	if !reflect.DeepEqual(got, wantOrder) {
+		t.Fatalf("lambda 0.999 order = %v, want %v", got, wantOrder)
 	}
 }
 

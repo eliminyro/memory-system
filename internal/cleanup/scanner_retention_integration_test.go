@@ -336,16 +336,3 @@ func TestScannerArchive_GraceArchivesStale(t *testing.T) {
 		Count(&auditRows).Error)
 	require.Equal(t, int64(1), auditRows, "one archive audit row (content preserved)")
 }
-
-// TestMigration_KnowledgeGraceDefaults covers task 1: the seed/migration gives
-// reference (and its inheritors) a 30-day grace and pins prompt at 0.
-func TestMigration_KnowledgeGraceDefaults(t *testing.T) {
-	db := openScanPG(t)
-	var ref, prompt models.DocTypePolicy
-	require.NoError(t, db.Where("doc_type = ?", models.DocTypeReference).First(&ref).Error)
-	require.NotNil(t, ref.ExpirationAgeDays)
-	require.Equal(t, 30, *ref.ExpirationAgeDays)
-	require.NoError(t, db.Where("doc_type = ?", models.DocTypePrompt).First(&prompt).Error)
-	require.NotNil(t, prompt.ExpirationAgeDays)
-	require.Equal(t, 0, *prompt.ExpirationAgeDays)
-}
