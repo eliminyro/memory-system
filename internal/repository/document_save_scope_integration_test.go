@@ -54,3 +54,34 @@ func TestDocumentSave_TenantScoped(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "updated-legit", reload.Title)
 }
+
+// Save must write the document row only. A doc loaded with its Sections used to
+// cascade-upsert them, storing an embed=false section's NULL embedding as '[]'.
+func TestDocumentSave_DoesNotTouchSections(t *testing.T) {
+	db := openLintPG(t)
+	tenantID := seedTenant(t, db)
+	t.Cleanup(func() { cleanupTenant(db, tenantID) })
+	ctx := context.Background()
+
+	doc := &models.Document{ID: uuid.New(), TenantID: tenantID, Category: "prompts", Slug: "null-emb-" + uuid.NewString(), Title: "t", DocType: models.DocTypeLearning}
+	require.NoError(t, db.Create(doc).Error)
+	sec := &models.Section{DocumentID: doc.ID, Ordinal: 0, Content: "orig"}
+	require.NoError(t, db.Omit("Embedding").Create(sec).Error)
+
+	docs := repository.NewDocumentRepository(db)
+	loaded, err := docs.GetByID(ctx, repository.ReadTenants(tenantID), doc.ID)
+	require.NoError(t, err)
+	require.Len(t, loaded.Sections, 1)
+	loaded.Title = "renamed"
+	loaded.Sections[0].Content = "changed in memory only"
+	require.NoError(t, docs.Save(ctx, tenantID, loaded))
+
+	var title, content string
+	var embNull bool
+	require.NoError(t, db.Raw(`SELECT title FROM documents WHERE id = ?`, doc.ID).Scan(&title).Error)
+	require.NoError(t, db.Raw(`SELECT content FROM sections WHERE id = ?`, sec.ID).Scan(&content).Error)
+	require.NoError(t, db.Raw(`SELECT embedding IS NULL FROM sections WHERE id = ?`, sec.ID).Scan(&embNull).Error)
+	require.Equal(t, "renamed", title)
+	require.Equal(t, "orig", content, "Save must not write the preloaded sections")
+	require.True(t, embNull, "a NULL embedding must stay NULL")
+}

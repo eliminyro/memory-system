@@ -9,7 +9,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/eliminyro/memory-system/internal/authz"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
 )
@@ -300,52 +299,39 @@ func (r *DocumentRepository) LatestHandoff(ctx context.Context, tenantIDs []uuid
 	return &doc, nil
 }
 
-// Save persists doc (and, via GORM associations, its sections) scoped to tenantID.
-// gorm's db.Save is a PK-keyed UPDATE with no tenant_id predicate, so before saving
-// we verify the row actually exists under tenantID: a cross-tenant id is un-writable
-// (returns ErrNotFound) rather than silently overwriting another tenant's document.
-// The mismatch guard stays for callers that pass a doc whose TenantID differs from
-// the write tenant.
+// Save persists doc's own columns scoped to tenantID. The write is a single UPDATE
+// whose WHERE carries both id and tenant_id, so a cross-tenant id is un-writable
+// (ErrNotFound) rather than overwriting another tenant's document. Associations are
+// never written: cascading Sections would store NULL embeddings as an invalid '[]'.
 func (r *DocumentRepository) Save(ctx context.Context, tenantID uuid.UUID, doc *models.Document) error {
 	if doc.TenantID != tenantID {
 		return fmt.Errorf("%w: document tenant mismatch", apperr.ErrInvalidInput)
 	}
-	var n int64
-	if err := r.db.WithContext(ctx).
+	res := r.db.WithContext(ctx).
 		Model(&models.Document{}).
 		Where("id = ? AND tenant_id = ?", doc.ID, tenantID).
-		Count(&n).Error; err != nil {
-		return err
+		Select("*").Omit(clause.Associations).
+		Updates(doc)
+	if res.Error != nil {
+		return res.Error
 	}
-	if n == 0 {
+	if res.RowsAffected == 0 {
 		return fmt.Errorf("%w: document %s", apperr.ErrNotFound, doc.ID)
 	}
-	return r.db.WithContext(ctx).Save(doc).Error
+	return nil
 }
 
 func (r *DocumentRepository) Delete(ctx context.Context, tenantID uuid.UUID, id uuid.UUID) error {
-	result := r.db.WithContext(ctx).Where("tenant_id = ?", tenantID).Delete(&models.Document{}, id)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return fmt.Errorf("%w: document %s", apperr.ErrNotFound, id)
-	}
-	// Prune the document's authz tuples: the document->tenant parent edge and any
-	// guest viewer/editor grants. relation_tuples has no FK cascade to documents
-	// (mirrors the tenant-delete prune in tenant.go:76-83).
-	if err := r.db.WithContext(ctx).Exec(
-		`DELETE FROM relation_tuples WHERE object_type = ? AND object_id = ?`,
-		authz.TypeDocument, id.String()).Error; err != nil {
-		return fmt.Errorf("delete document tuples: %w", err)
-	}
-	// cleanup_queue references docs by doc_a_id/doc_b_id with no FK cascade, so a
-	// pending near-dup pair would dangle after an interactive delete — prune it too.
-	if err := r.db.WithContext(ctx).Exec(
-		`DELETE FROM cleanup_queue WHERE doc_a_id = ? OR doc_b_id = ?`, id, id).Error; err != nil {
-		return fmt.Errorf("delete document cleanup queue: %w", err)
-	}
-	return nil
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		n, err := purgeDocuments(tx, tenantID, &id)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: document %s", apperr.ErrNotFound, id)
+		}
+		return nil
+	})
 }
 
 // IndexDepth controls the aggregation level of GenerateIndex output.

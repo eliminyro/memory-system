@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/eliminyro/memory-system/internal/authz"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
@@ -62,61 +63,55 @@ func (r *TenantRepository) Update(ctx context.Context, tenant *models.Tenant) er
 	return r.db.WithContext(ctx).Save(tenant).Error
 }
 
-// Delete removes a tenant and everything scoped to it in one transaction: the
-// authz relation tuples (document, tenant, and service-principal), its documents
-// (with their sections), API keys, and the per-tenant bookkeeping tables
-// (import_jobs, cleanup_queue, override_log, deletion_events). tenant_users cascade
-// via their FK. Leaving any of these behind orphans rows and — for the tuples —
-// leaves live authorization grants pointing at a tenant that no longer exists.
+// Patch reads the tenant under a row lock, applies mutate and saves it, all in one
+// transaction, so two concurrent patches to different fields both survive. A mutate
+// error rolls back and is returned unchanged.
+func (r *TenantRepository) Patch(ctx context.Context, id uuid.UUID, mutate func(*models.Tenant) error) (*models.Tenant, error) {
+	var tenant models.Tenant
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&tenant, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: tenant %s", apperr.ErrNotFound, id)
+			}
+			return err
+		}
+		if err := mutate(&tenant); err != nil {
+			return err
+		}
+		return tx.Save(&tenant).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &tenant, nil
+}
+
+// Delete removes a tenant and everything scoped to it in one transaction: its
+// documents (via purgeDocuments, shared with document delete), API keys, every
+// per-tenant bookkeeping table (including mutation_history, which holds pre-change
+// document text, and metric_events) and the authz tuples. tenant_users cascade via
+// their FK. Leaving any of these behind orphans rows and, for the tuples, leaves live
+// authorization grants pointing at a tenant that no longer exists.
 func (r *TenantRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Prune document-scoped authz tuples FIRST — the object_id set is derived from
-		// the documents that must still exist. Covers document#viewer/editor guest
-		// grants and the document->tenant parent edge (subject_type=tenant).
-		if err := tx.Exec(`
-			DELETE FROM relation_tuples
-			WHERE object_type = ? AND object_id IN (
-				SELECT id::text FROM documents WHERE tenant_id = ?
-			)
-		`, authz.TypeDocument, id).Error; err != nil {
-			return fmt.Errorf("delete tenant document tuples: %w", err)
+		if _, err := purgeDocuments(tx, id, nil); err != nil {
+			return err
 		}
 
-		// Delete sections of the tenant's documents (raw subquery).
-		if err := tx.Exec(`
-			DELETE FROM sections WHERE document_id IN (
-				SELECT id FROM documents WHERE tenant_id = ?
-			)
-		`, id).Error; err != nil {
-			return fmt.Errorf("delete tenant sections: %w", err)
-		}
-
-		if err := tx.Where("tenant_id = ?", id).Delete(&models.Document{}).Error; err != nil {
-			return fmt.Errorf("delete tenant documents: %w", err)
-		}
-
-		if err := tx.Where("tenant_id = ?", id).Delete(&models.APIKey{}).Error; err != nil {
-			return fmt.Errorf("delete tenant api keys: %w", err)
-		}
-
-		// Per-tenant bookkeeping tables, all scoped by tenant_id.
-		if err := tx.Where("tenant_id = ?", id).Delete(&models.ImportJob{}).Error; err != nil {
-			return fmt.Errorf("delete tenant import jobs: %w", err)
-		}
-		if err := tx.Where("tenant_id = ?", id).Delete(&models.CleanupQueue{}).Error; err != nil {
-			return fmt.Errorf("delete tenant cleanup queue: %w", err)
-		}
-		if err := tx.Where("tenant_id = ?", id).Delete(&models.OverrideLog{}).Error; err != nil {
-			return fmt.Errorf("delete tenant override log: %w", err)
-		}
-		if err := tx.Where("tenant_id = ?", id).Delete(&models.DeletionEvent{}).Error; err != nil {
-			return fmt.Errorf("delete tenant deletion events: %w", err)
+		// Tables keyed by tenant_id. Add new tenant-scoped tables here; the
+		// integration test enumerates tenant_id columns and fails on a missing one.
+		for _, table := range []string{
+			"api_keys", "document_edges", "import_jobs", "cleanup_queue", "override_log",
+			"deletion_events", "mutation_history", "metric_events",
+		} {
+			if err := tx.Exec("DELETE FROM "+table+" WHERE tenant_id = ?", id).Error; err != nil {
+				return fmt.Errorf("delete tenant %s: %w", table, err)
+			}
 		}
 
 		// Tenant-scoped authz tuples. The tenant id occupies two positions:
 		//   - object: tenant:<id>#{system,admin,owner,manager,member,viewer}@... grants.
-		//   - subject: document:<d>#tenant@tenant:<id> edges (already pruned above with
-		//     the documents; covered here defensively).
+		//   - subject: document:<d>#tenant@tenant:<id> edges.
 		if err := tx.Exec(`
 			DELETE FROM relation_tuples
 			WHERE (object_type = ? AND object_id = ?)
@@ -127,7 +122,7 @@ func (r *TenantRepository) Delete(ctx context.Context, id uuid.UUID) error {
 
 		// Service-principal tuples: the tenant's svc principal is a user subject
 		// (subject_type=user, subject_id="svc:<tenant>") and can hold grants OUTSIDE
-		// the tenant object — notably system:memory#admin — so it needs its own prune.
+		// the tenant object, notably system:memory#admin, so it needs its own prune.
 		if err := tx.Exec(`
 			DELETE FROM relation_tuples
 			WHERE subject_type = ? AND subject_id = ?
