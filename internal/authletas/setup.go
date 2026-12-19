@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 
@@ -110,9 +109,9 @@ func (w *Wiring) Mount(mux *http.ServeMux) {
 }
 
 // Setup builds the authlet AS, bearer middleware, PRM handler, and cleanup
-// launcher; caller mounts routes with Wiring.Mount. Reads AUTHLET_MASTER_KEY
-// from env and does synchronous Google OIDC discovery — an unreachable Google
-// is a startup failure. The JWT `sub` is the per-user tenant_users.id (set by
+// launcher; caller mounts routes with Wiring.Mount. masterKeyHex is
+// config.AUTHLET_MASTER_KEY. Setup runs Google OIDC discovery synchronously, so an
+// unreachable Google is a startup failure. The JWT `sub` is the per-user tenant_users.id (set by
 // MemoryUserResolver). idTokenClaims/additionalClaims look the email up by that
 // unique id, and additionalClaims also embeds a signed `tenant_id` claim so
 // UserContextBridge can attach tenant+subject+email from the token alone — no DB
@@ -123,7 +122,7 @@ func Setup(
 	ctx context.Context,
 	db *gorm.DB,
 	store storage.Storage,
-	googleClientID, googleClientSecret, baseURL string,
+	googleClientID, googleClientSecret, baseURL, masterKeyHex string,
 	logger *slog.Logger,
 ) (*Wiring, error) {
 	if db == nil {
@@ -145,7 +144,7 @@ func Setup(
 	// Anchor issuer/audience/PRM/redirect at the deployment's own base URL.
 	urls := deriveURLs(baseURL)
 
-	masterKey, err := loadMasterKey()
+	masterKey, err := parseMasterKey(masterKeyHex)
 	if err != nil {
 		return nil, fmt.Errorf("master key: %w", err)
 	}
@@ -295,11 +294,10 @@ func queryUserClaims(ctx context.Context, db *gorm.DB, logger *slog.Logger, user
 	return row.Email, row.TenantID, true
 }
 
-// loadMasterKey reads and hex-decodes AUTHLET_MASTER_KEY, which must be exactly
-// 32 bytes — jwt.NewManager uses it to seal the signing-key blob (AES-256-GCM).
-// Generate with `openssl rand -hex 32`.
-func loadMasterKey() ([]byte, error) {
-	h := os.Getenv("AUTHLET_MASTER_KEY")
+// parseMasterKey hex-decodes AUTHLET_MASTER_KEY (read once by internal/config),
+// which must be exactly 32 bytes — jwt.NewManager uses it to seal the
+// signing-key blob (AES-256-GCM). Generate with `openssl rand -hex 32`.
+func parseMasterKey(h string) ([]byte, error) {
 	if h == "" {
 		return nil, errors.New("AUTHLET_MASTER_KEY env var not set")
 	}

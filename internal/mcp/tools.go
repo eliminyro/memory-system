@@ -11,11 +11,12 @@ import (
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/repository"
 	"github.com/eliminyro/memory-system/internal/service"
+	"github.com/eliminyro/memory-system/internal/wire"
 )
 
-// maxContentSize caps a section/document body. The search limit and query-length
-// bounds live in the service package (service.MaxSearchLimit / service.MaxQueryLen)
-// so the MCP and HTTP read surfaces share one source of truth.
+// maxContentSize caps a section/document body. The limit rule lives in
+// internal/paging and the query-length bound in service.MaxQueryLen, so the MCP
+// and HTTP read surfaces share one source of truth.
 const maxContentSize = 10 << 20 // 10 MB
 
 func (s *Server) registerTools(srv *mcpsdk.Server) {
@@ -142,7 +143,7 @@ type SearchMemoryInput struct {
 	Category    *string `json:"category,omitempty" jsonschema:"Filter by category: learnings, preferences, projects"`
 	Subcategory *string `json:"subcategory,omitempty" jsonschema:"Filter by subcategory: go, infrastructure, hilo, etc."`
 	DocType     *string `json:"doc_type,omitempty" jsonschema:"Filter by document type: project_state, audit, learning, preference, tool, reference, journal"`
-	Limit       int     `json:"limit,omitempty" jsonschema:"Max results (default 10)"`
+	Limit       int     `json:"limit,omitempty" jsonschema:"Max results (default 10, at most 100)"`
 	ForceRead   bool    `json:"force_read,omitempty" jsonschema:"Audited read override, recorded in override_log. Requires reason. Content is never withheld, so this only records the access."`
 	Reason      string  `json:"reason,omitempty" jsonschema:"Required when force_read=true. Brief explanation of why the override is justified."`
 	TenantID    *string `json:"tenant_id,omitempty" jsonschema:"(Admin only) Target a specific tenant. Omit to use your own."`
@@ -185,7 +186,7 @@ type GetDocumentHistoryInput struct {
 }
 
 type GetCleanupQueueInput struct {
-	Limit           int     `json:"limit,omitempty" jsonschema:"Max entries to return (default 50)"`
+	Limit           int     `json:"limit,omitempty" jsonschema:"Max entries to return (default 50, at most 100)"`
 	IncludeResolved bool    `json:"include_resolved,omitempty" jsonschema:"Include already-resolved rows in the result (default false — only pending)"`
 	TenantID        *string `json:"tenant_id,omitempty" jsonschema:"(Admin only) Target a specific tenant. Omit to use your own."`
 }
@@ -253,7 +254,7 @@ type ListDocumentsInput struct {
 	SubcategoryPrefix *string `json:"subcategory_prefix,omitempty" jsonschema:"Browse a subtree: return docs whose subcategory equals this or begins with it plus '/'. Segment-anchored — 'a11s' matches 'a11s' and 'a11s/platform' but not 'a11something'. Use instead of an exact subcategory to list a branch."`
 	OrderBy           *string `json:"order_by,omitempty" jsonschema:"Sort field: slug (default), created_at, updated_at, or title."`
 	Order             *string `json:"order,omitempty" jsonschema:"Sort direction: asc (default) or desc."`
-	Limit             *int    `json:"limit,omitempty" jsonschema:"Max documents to return; omit for all. Paging is for large categories — prefer slug_prefix to narrow."`
+	Limit             *int    `json:"limit,omitempty" jsonschema:"Max documents to return (at most 100); omit for all. Paging is for large categories — prefer slug_prefix to narrow."`
 	Offset            *int    `json:"offset,omitempty" jsonschema:"Rows to skip; requires limit."`
 	TenantID          *string `json:"tenant_id,omitempty" jsonschema:"(Admin only) Target a specific tenant. Omit to use your own."`
 }
@@ -275,7 +276,7 @@ type GenerateIndexInput struct {
 
 type GetRelatedInput struct {
 	DocumentID string  `json:"document_id" jsonschema:"UUID of the target document"`
-	Limit      int     `json:"limit,omitempty" jsonschema:"Max results (default 5)"`
+	Limit      int     `json:"limit,omitempty" jsonschema:"Max results (default 5, at most 100)"`
 	TenantID   *string `json:"tenant_id,omitempty" jsonschema:"(Admin only) Target a specific tenant. Omit to use your own."`
 }
 
@@ -326,9 +327,6 @@ func parseTenantOverride(raw *string) (*uuid.UUID, error) {
 func (s *Server) SearchMemory(ctx context.Context, _ *mcpsdk.CallToolRequest, input SearchMemoryInput) (*mcpsdk.CallToolResult, any, error) {
 	if input.Query == "" || len(input.Query) > service.MaxQueryLen {
 		return errorResult("query is required and must be <= 10000 characters"), nil, nil
-	}
-	if input.Limit > service.MaxSearchLimit {
-		input.Limit = service.MaxSearchLimit
 	}
 	tenantOverride, err := parseTenantOverride(input.TenantID)
 	if err != nil {
@@ -404,7 +402,7 @@ func (s *Server) GetDocumentHistory(ctx context.Context, _ *mcpsdk.CallToolReque
 	if err != nil {
 		return toolErr("get document history", err)
 	}
-	return jsonResult(entries), nil, nil
+	return jsonResult(wire.List(entries)), nil, nil
 }
 
 func (s *Server) MarkVerified(ctx context.Context, _ *mcpsdk.CallToolRequest, input MarkVerifiedInput) (*mcpsdk.CallToolResult, any, error) {
@@ -441,9 +439,6 @@ func (s *Server) FlagChanged(ctx context.Context, _ *mcpsdk.CallToolRequest, inp
 }
 
 func (s *Server) GetCleanupQueue(ctx context.Context, _ *mcpsdk.CallToolRequest, input GetCleanupQueueInput) (*mcpsdk.CallToolResult, any, error) {
-	if input.Limit > service.MaxSearchLimit {
-		input.Limit = service.MaxSearchLimit
-	}
 	tenantOverride, err := parseTenantOverride(input.TenantID)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
@@ -452,7 +447,7 @@ func (s *Server) GetCleanupQueue(ctx context.Context, _ *mcpsdk.CallToolRequest,
 	if err != nil {
 		return toolErr("get cleanup queue", err)
 	}
-	return jsonResult(rows), nil, nil
+	return jsonResult(wire.List(rows)), nil, nil
 }
 
 func (s *Server) MarkCleanupDone(ctx context.Context, _ *mcpsdk.CallToolRequest, input MarkCleanupDoneInput) (*mcpsdk.CallToolResult, any, error) {
@@ -645,7 +640,7 @@ func (s *Server) ListDocuments(ctx context.Context, _ *mcpsdk.CallToolRequest, i
 	for i, d := range docs {
 		entries[i] = docEntry{ID: d.ID.String(), Path: d.Path(), Title: d.Title, Flagged: d.Flagged, ArchivesInDays: d.ArchivesInDays}
 	}
-	return jsonResult(entries), nil, nil
+	return jsonResult(wire.List(entries)), nil, nil
 }
 
 func (s *Server) PutSection(ctx context.Context, _ *mcpsdk.CallToolRequest, input PutSectionInput) (*mcpsdk.CallToolResult, any, error) {
@@ -692,7 +687,7 @@ func (s *Server) GenerateIndex(ctx context.Context, _ *mcpsdk.CallToolRequest, i
 	if err != nil {
 		return toolErr("generate index", err)
 	}
-	return jsonResult(entries), nil, nil
+	return jsonResult(wire.List(entries)), nil, nil
 }
 
 func (s *Server) GetRelated(ctx context.Context, _ *mcpsdk.CallToolRequest, input GetRelatedInput) (*mcpsdk.CallToolResult, any, error) {
@@ -703,9 +698,6 @@ func (s *Server) GetRelated(ctx context.Context, _ *mcpsdk.CallToolRequest, inpu
 	if err != nil {
 		return errorResult("invalid document_id: " + err.Error()), nil, nil
 	}
-	if input.Limit > service.MaxSearchLimit {
-		input.Limit = service.MaxSearchLimit
-	}
 	tenantOverride, err := parseTenantOverride(input.TenantID)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
@@ -714,7 +706,7 @@ func (s *Server) GetRelated(ctx context.Context, _ *mcpsdk.CallToolRequest, inpu
 	if err != nil {
 		return toolErr("get related", err)
 	}
-	return jsonResult(results), nil, nil
+	return jsonResult(wire.List(results)), nil, nil
 }
 
 func (s *Server) LinkDocuments(ctx context.Context, _ *mcpsdk.CallToolRequest, input LinkDocumentsInput) (*mcpsdk.CallToolResult, any, error) {
@@ -756,7 +748,7 @@ func (s *Server) ListDocumentEdges(ctx context.Context, _ *mcpsdk.CallToolReques
 	if err != nil {
 		return toolErr("list document edges", err)
 	}
-	return jsonResult(edges), nil, nil
+	return jsonResult(wire.List(edges)), nil, nil
 }
 
 func (s *Server) Resume(ctx context.Context, _ *mcpsdk.CallToolRequest, input ResumeInput) (*mcpsdk.CallToolResult, any, error) {
@@ -804,7 +796,7 @@ func (s *Server) LintMemory(ctx context.Context, _ *mcpsdk.CallToolRequest, inpu
 	if err != nil {
 		return toolErr("lint memory", err)
 	}
-	return jsonResult(findings), nil, nil
+	return jsonResult(wire.List(findings)), nil, nil
 }
 
 // --- Helpers ---

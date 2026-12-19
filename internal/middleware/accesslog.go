@@ -68,7 +68,8 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter 
 
 // AccessLog logs one metadata line per request. Outermost so the status covers
 // auth/rate-limit rejections; bodies, query strings and auth headers are never
-// logged, and probe endpoints log at Debug.
+// logged, and probe endpoints log at Debug. Tenant and subject come from an
+// identity holder that the auth middleware fills.
 func AccessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rid := newRequestID()
@@ -76,17 +77,19 @@ func AccessLog(next http.Handler) http.Handler {
 			r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, rid))
 			w.Header().Set("X-Request-Id", rid)
 		}
+		ctx, ident := auth.WithIdentityHolder(r.Context())
+		r = r.WithContext(ctx)
 		rec := &statusRecorder{ResponseWriter: w}
 		start := time.Now()
 		next.ServeHTTP(rec, r)
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}
-		logAccess(r, rec, rid, time.Since(start))
+		logAccess(r, rec, rid, ident, time.Since(start))
 	})
 }
 
-func logAccess(r *http.Request, rec *statusRecorder, rid string, d time.Duration) {
+func logAccess(r *http.Request, rec *statusRecorder, rid string, ident *auth.IdentityHolder, d time.Duration) {
 	attrs := []any{
 		"method", r.Method,
 		"path", r.URL.Path,
@@ -97,11 +100,12 @@ func logAccess(r *http.Request, rec *statusRecorder, rid string, d time.Duration
 	if rid != "" {
 		attrs = append(attrs, "request_id", rid)
 	}
-	if tid := auth.TenantIDFromContext(r.Context()); tid != uuid.Nil {
+	tid, subj := ident.Identity()
+	if tid != uuid.Nil {
 		attrs = append(attrs, "tenant_id", tid.String())
 	}
-	if subj, ok := auth.SubjectFromContext(r.Context()); ok && subj.ID != "" {
-		attrs = append(attrs, "subject", subj.ID)
+	if subj != "" {
+		attrs = append(attrs, "subject", subj)
 	}
 
 	const msg = "http request"

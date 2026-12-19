@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/paging"
 )
 
 // MetricEventRepository appends, aggregates, and prunes the metric_events log —
@@ -82,9 +83,7 @@ type TopAccessedDoc struct {
 // TopAccessed returns the limit most-accessed documents (by access-event count) at/
 // after since, LEFT JOINing documents for the current path/title.
 func (r *MetricEventRepository) TopAccessed(ctx context.Context, since time.Time, limit int) ([]TopAccessedDoc, error) {
-	if limit <= 0 {
-		limit = 10
-	}
+	limit = paging.Clamp(limit, paging.DefaultSearch)
 	type row struct {
 		DocID       uuid.UUID
 		TenantID    uuid.UUID

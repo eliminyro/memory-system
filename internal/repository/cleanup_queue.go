@@ -12,6 +12,7 @@ import (
 
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/paging"
 )
 
 type CleanupQueueRepository struct {
@@ -24,9 +25,7 @@ func NewCleanupQueueRepository(db *gorm.DB) *CleanupQueueRepository {
 
 // ListPending returns unresolved queue entries, newest first.
 func (r *CleanupQueueRepository) ListPending(ctx context.Context, tenantID uuid.UUID, limit int) ([]models.CleanupQueue, error) {
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = paging.Clamp(limit, paging.DefaultList)
 	var rows []models.CleanupQueue
 	if err := r.db.WithContext(ctx).
 		Where("tenant_id IN ? AND resolved_at IS NULL", readTenants(tenantID)).
@@ -40,9 +39,7 @@ func (r *CleanupQueueRepository) ListPending(ctx context.Context, tenantID uuid.
 
 // ListAll returns queue entries for the tenant, most recent first.
 func (r *CleanupQueueRepository) ListAll(ctx context.Context, tenantID uuid.UUID, limit int) ([]models.CleanupQueue, error) {
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = paging.Clamp(limit, paging.DefaultList)
 	var rows []models.CleanupQueue
 	if err := r.db.WithContext(ctx).
 		Where("tenant_id IN ?", readTenants(tenantID)).

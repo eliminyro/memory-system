@@ -14,7 +14,9 @@ import (
 	"github.com/eliminyro/memory-system/internal/auth"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
+	"github.com/eliminyro/memory-system/internal/paging"
 	"github.com/eliminyro/memory-system/internal/service"
+	"github.com/eliminyro/memory-system/internal/wire"
 )
 
 // apiHandler backs the JSON API. Every handler runs behind bearer + UserContextBridge,
@@ -247,11 +249,12 @@ func (o *optFloat) UnmarshalJSON(b []byte) error {
 // marshal to a JSON array ([]), never null. A null body breaks the /ui client on an
 // empty corpus (design D2); this keeps the "a list endpoint always returns an array"
 // contract at the HTTP boundary.
-func jsonList[T any](s []T) []T {
-	if s == nil {
-		return []T{}
-	}
-	return s
+func jsonList[T any](s []T) []T { return wire.List(s) }
+
+// queryInt parses a numeric query value; absent or invalid input is 0.
+func queryInt(v string) int {
+	n, _ := strconv.Atoi(v)
+	return n
 }
 
 // writeErr maps apperr sentinels to HTTP status + JSON {error}: ErrNotFound 404
@@ -321,13 +324,7 @@ func (h *apiHandler) getSearch(w http.ResponseWriter, r *http.Request) {
 	if dt := strings.TrimSpace(q.Get("doc_type")); dt != "" {
 		docType = &dt
 	}
-	limit := 10
-	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
-		limit = n
-	}
-	if limit > service.MaxSearchLimit {
-		limit = service.MaxSearchLimit
-	}
+	limit := paging.Clamp(queryInt(q.Get("limit")), paging.DefaultSearch)
 	tenantID, err := tenantFilter(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid tenant_id")
@@ -379,7 +376,7 @@ func (h *apiHandler) getDocumentHistory(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, entries)
+	writeJSON(w, http.StatusOK, jsonList(entries))
 }
 
 // createEdge backs POST /documents/{id}/edges: {id} is the source document, the
@@ -523,17 +520,8 @@ func (h *apiHandler) listDocuments(w http.ResponseWriter, r *http.Request) {
 	// Paginate the browse path: default page when absent/invalid, clamp to the
 	// max, floor offset at 0. The MCP tool is unbounded by default; here we always
 	// pass a positive limit, so offset-without-limit never trips (design D2/D4).
-	limit := service.DefaultListLimit
-	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
-		limit = n
-	}
-	if limit > service.MaxListLimit {
-		limit = service.MaxListLimit
-	}
-	offset := 0
-	if n, err := strconv.Atoi(q.Get("offset")); err == nil && n > 0 {
-		offset = n
-	}
+	limit := paging.Clamp(queryInt(q.Get("limit")), paging.DefaultList)
+	offset := max(queryInt(q.Get("offset")), 0)
 	var slugPrefix, subcategoryPrefix, orderBy, order *string
 	if v := q.Get("slug_prefix"); v != "" {
 		slugPrefix = &v

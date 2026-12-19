@@ -19,10 +19,16 @@ import (
 // boot-time seed (internal/authletstore.SeedUIClient) a stable id to register.
 const DefaultUIClientID = "memory-ui"
 
+// Config holds the process environment. Options marked "seed" or "seeds
+// instance_config" only supply the first stored value (database.Migrate keeps
+// an existing one); afterwards the instance_config value, editable through the
+// admin API, is the single source and the env var is ignored.
 type Config struct {
 	DatabaseURL string `env:"DATABASE_URL" envDefault:"postgres://memory:memory@localhost:5432/memory?sslmode=disable"`
 	ServerAddr  string `env:"SERVER_ADDR" envDefault:":8080"`
-	LogLevel    string `env:"LOG_LEVEL" envDefault:"info"`
+	// DBMaxOpenConns is the database connection pool size (must be >= 1).
+	DBMaxOpenConns int    `env:"DB_MAX_OPEN_CONNS" envDefault:"10"`
+	LogLevel       string `env:"LOG_LEVEL" envDefault:"info"`
 
 	// Embedding provider: "ollama", "gcp", "openai", "aws", or "fake". Default
 	// dimension matches the default model (ollama nomic-embed-text=768) so a stock
@@ -112,11 +118,10 @@ type Config struct {
 	// SIGNUP_ALLOWED_DOMAINS gates self-serve tenant provisioning: a
 	// comma-separated allow-list of email domains (e.g. "example.com,acme.org")
 	// whose verified identities may auto-provision a personal tenant on first
-	// login. Entries are lowercased and trimmed at load into SignupAllowedDomains.
-	// Empty/unset ⇒ empty slice, meaning PUBLIC (any verified identity may
-	// self-provision) — see design decision 2.
+	// login. Seed-only: the live gate reads the stored instance_config value, and
+	// ParseAllowedDomains / SignupIsPublic interpret it. An empty list means
+	// PUBLIC (any verified identity may self-provision).
 	SignupAllowedDomainsSpec string `env:"SIGNUP_ALLOWED_DOMAINS"`
-	SignupAllowedDomains     []string
 
 	// PublicBaseURL is the external origin (scheme+host, no path/trailing slash),
 	// e.g. "https://mem.example.org". Anchors the authlet issuer/audience/PRM/
@@ -202,6 +207,11 @@ func parseBool(s string) (bool, error) {
 	return strconv.ParseBool(s)
 }
 
+// SignupIsPublic reports whether a SIGNUP_ALLOWED_DOMAINS spec leaves signup
+// open to any verified identity. The gate and the boot warning both use it, so
+// a garbled restrictive value that normalizes to empty is treated as public in both.
+func SignupIsPublic(spec string) bool { return len(ParseAllowedDomains(spec)) == 0 }
+
 // ParseAllowedDomains splits a comma-separated SIGNUP_ALLOWED_DOMAINS spec into
 // a normalized allow-list: each entry lowercased and trimmed, empties dropped.
 // An empty/whitespace-only spec yields nil (len 0), which callers treat as
@@ -236,9 +246,6 @@ func Load() (*Config, error) {
 	if err := ValidateSelfServicePolicy(cfg.SelfServicePolicy); err != nil {
 		return nil, err
 	}
-
-	// Self-serve signup domain allow-list (empty ⇒ public).
-	cfg.SignupAllowedDomains = ParseAllowedDomains(cfg.SignupAllowedDomainsSpec)
 
 	// Both Google client envs are the OAuth opt-in signal; one without the other
 	// is a deployment bug (OIDC discovery needs both).
@@ -276,6 +283,10 @@ func Load() (*Config, error) {
 		if cfg.GCPProject == "" {
 			return nil, fmt.Errorf("GCP_PROJECT is required when EMBEDDING_PROVIDER=gcp")
 		}
+	}
+
+	if cfg.DBMaxOpenConns < 1 {
+		return nil, fmt.Errorf("DB_MAX_OPEN_CONNS must be >= 1, got %d", cfg.DBMaxOpenConns)
 	}
 
 	if err := ValidateHistoryRetentionDays(cfg.HistoryRetentionDays); err != nil {

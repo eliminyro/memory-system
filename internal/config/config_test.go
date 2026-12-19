@@ -373,34 +373,12 @@ func TestParseAllowedDomains(t *testing.T) {
 	}
 }
 
-func TestLoadParsesSignupAllowedDomains(t *testing.T) {
-	t.Run("unset is public (empty slice)", func(t *testing.T) {
-		t.Setenv("SIGNUP_ALLOWED_DOMAINS", "")
-		cfg, err := Load()
-		if err != nil {
-			t.Fatalf("load: %v", err)
+func TestSignupIsPublic(t *testing.T) {
+	for spec, want := range map[string]bool{"": true, " , ,": true, "example.com": false, " Acme.ORG , x.io": false} {
+		if got := SignupIsPublic(spec); got != want {
+			t.Errorf("SignupIsPublic(%q) = %v, want %v", spec, got, want)
 		}
-		if len(cfg.SignupAllowedDomains) != 0 {
-			t.Fatalf("SignupAllowedDomains = %v, want empty", cfg.SignupAllowedDomains)
-		}
-	})
-
-	t.Run("normalized allow-list", func(t *testing.T) {
-		t.Setenv("SIGNUP_ALLOWED_DOMAINS", " Example.COM , acme.org ")
-		cfg, err := Load()
-		if err != nil {
-			t.Fatalf("load: %v", err)
-		}
-		want := []string{"example.com", "acme.org"}
-		if len(cfg.SignupAllowedDomains) != len(want) {
-			t.Fatalf("SignupAllowedDomains = %v, want %v", cfg.SignupAllowedDomains, want)
-		}
-		for i := range want {
-			if cfg.SignupAllowedDomains[i] != want[i] {
-				t.Fatalf("SignupAllowedDomains[%d] = %q, want %q", i, cfg.SignupAllowedDomains[i], want[i])
-			}
-		}
-	})
+	}
 }
 
 // TestLoadDefaultEmbeddingDimensionsMatchesDefaultModel guards audit #12: a
@@ -591,5 +569,26 @@ func TestLoadRejectsCandidatePoolOutOfRange(t *testing.T) {
 				t.Fatalf("loaded out-of-range CandidatePool: %d", cfg.CandidatePool)
 			}
 		})
+	}
+}
+
+func TestLoadDBMaxOpenConns(t *testing.T) {
+	t.Setenv("DB_MAX_OPEN_CONNS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.DBMaxOpenConns != 10 {
+		t.Fatalf("default pool = %d, want 10", cfg.DBMaxOpenConns)
+	}
+
+	t.Setenv("DB_MAX_OPEN_CONNS", "25")
+	if cfg, err = Load(); err != nil || cfg.DBMaxOpenConns != 25 {
+		t.Fatalf("pool = %v, err = %v, want 25", cfg, err)
+	}
+
+	t.Setenv("DB_MAX_OPEN_CONNS", "0")
+	if _, err = Load(); err == nil {
+		t.Fatal("expected error for DB_MAX_OPEN_CONNS=0")
 	}
 }

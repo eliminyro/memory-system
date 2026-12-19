@@ -124,7 +124,7 @@ func (h *adminAPIHandler) listTenants(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tenants)
+	writeJSON(w, http.StatusOK, jsonList(tenants))
 }
 
 // createTenant accepts name + optional owner_email + optional "type" in the body
@@ -144,7 +144,7 @@ func (h *adminAPIHandler) listUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, users)
+	writeJSON(w, http.StatusOK, jsonList(users))
 }
 
 func (h *adminAPIHandler) listKeys(w http.ResponseWriter, r *http.Request) {
@@ -157,7 +157,7 @@ func (h *adminAPIHandler) listKeys(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, keys)
+	writeJSON(w, http.StatusOK, jsonList(keys))
 }
 
 func (h *adminAPIHandler) createKey(w http.ResponseWriter, r *http.Request) {
@@ -350,7 +350,7 @@ func (h *adminAPIHandler) getDocTypePolicies(w http.ResponseWriter, r *http.Requ
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "effective": eff})
+	writeJSON(w, http.StatusOK, map[string]any{"rows": jsonList(rows), "effective": eff})
 }
 
 // patchDocTypePolicy writes one policy row; the service validates the merged

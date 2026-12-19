@@ -5,6 +5,8 @@ import (
 
 	"github.com/google/uuid"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/eliminyro/memory-system/internal/wire"
 )
 
 // --- Input types ---
@@ -156,7 +158,7 @@ func (s *Server) ListTenantGrants(ctx context.Context, _ *mcpsdk.CallToolRequest
 	if err != nil {
 		return handleAdminError(err)
 	}
-	return jsonResult(grants), nil, nil
+	return jsonResult(wire.List(grants)), nil, nil
 }
 
 func (s *Server) ListDocumentGrants(ctx context.Context, _ *mcpsdk.CallToolRequest, input ListDocumentGrantsInput) (*mcpsdk.CallToolResult, any, error) {
@@ -168,5 +170,5 @@ func (s *Server) ListDocumentGrants(ctx context.Context, _ *mcpsdk.CallToolReque
 	if err != nil {
 		return handleAdminError(err)
 	}
-	return jsonResult(grants), nil, nil
+	return jsonResult(wire.List(grants)), nil, nil
 }

@@ -14,6 +14,7 @@ import (
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
 	"github.com/eliminyro/memory-system/internal/service"
+	"github.com/eliminyro/memory-system/internal/wire"
 )
 
 const maxAdminFieldLen = 200
@@ -100,73 +101,87 @@ type SetDocTypePolicyInput struct {
 
 // --- Registration ---
 
-func (s *Server) registerAdminTools(srv *mcpsdk.Server) {
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+// toolSet registers admin tools on srv and records their names. A nil srv only
+// collects the names, so the instructions can be built before the server exists.
+type toolSet struct {
+	srv   *mcpsdk.Server
+	names []string
+}
+
+func addTool[In, Out any](ts *toolSet, t *mcpsdk.Tool, h mcpsdk.ToolHandlerFor[In, Out]) {
+	ts.names = append(ts.names, t.Name)
+	if ts.srv != nil {
+		mcpsdk.AddTool(ts.srv, t, h)
+	}
+}
+
+func (s *Server) registerAdminTools(ts *toolSet) {
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "list_tenants",
 		Description: "List all tenants. Admin only.",
 	}, s.ListTenants)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "create_tenant",
 		Description: "Create a new tenant. Admin only.",
 	}, s.CreateTenant)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "update_tenant",
 		Description: "Update an existing tenant: name, type (personal/shared), the feature toggles (duplicate_guard, cleanup_scan_enabled), and self_service_policy (open/admin_only/inherit). Admin only.",
 	}, s.UpdateTenant)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "get_doc_type_policies",
 		Description: "List the per-doc_type policy rows and their resolved effective values (NULLs on a row mark inherited values). Instance admin only.",
 	}, s.GetDocTypePolicies)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "set_doc_type_policy",
 		Description: "Write one doc_type policy row (curation, embed/search, write_mode, identity rules). NULL fields inherit from reference. Validated against the merged result; applies instance-wide immediately. Instance admin only.",
 	}, s.SetDocTypePolicy)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "delete_tenant",
 		Description: "Delete a tenant. Cannot delete the bootstrap tenant. Admin only.",
 	}, s.DeleteTenant)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "create_api_key",
 		Description: "Create an API key for a tenant. Returns the plaintext key (shown only once). Admin only.",
 	}, s.CreateAPIKey)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "list_api_keys",
 		Description: "List API keys for a tenant. Admin only.",
 	}, s.ListAPIKeys)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "revoke_api_key",
 		Description: "Revoke an API key. Admin only.",
 	}, s.RevokeAPIKey)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "rotate_api_key",
 		Description: "Rotate an API key: issue a replacement and retire the predecessor (immediately, or after an optional grace window). Returns the new plaintext key once. Admin only.",
 	}, s.RotateAPIKey)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "grant_user",
 		Description: "Grant a human email access to a tenant with a role (member/admin). Admin only.",
 	}, s.GrantUser)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "list_users",
 		Description: "List the email->tenant user mappings for a tenant. Admin only.",
 	}, s.ListUsers)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "update_user_role",
 		Description: "Change a user's role (member/admin). Admin only.",
 	}, s.UpdateUserRole)
 
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+	addTool(ts, &mcpsdk.Tool{
 		Name:        "revoke_user",
 		Description: "Revoke a user's tenant access by email. Admin only.",
 	}, s.RevokeUser)
@@ -179,7 +194,7 @@ func (s *Server) ListTenants(ctx context.Context, _ *mcpsdk.CallToolRequest, _ L
 	if err != nil {
 		return handleAdminError(err)
 	}
-	return jsonResult(tenants), nil, nil
+	return jsonResult(wire.List(tenants)), nil, nil
 }
 
 func (s *Server) CreateTenant(ctx context.Context, _ *mcpsdk.CallToolRequest, input CreateTenantInput) (*mcpsdk.CallToolResult, any, error) {
@@ -263,7 +278,7 @@ func (s *Server) ListAPIKeys(ctx context.Context, _ *mcpsdk.CallToolRequest, inp
 	if err != nil {
 		return handleAdminError(err)
 	}
-	return jsonResult(keys), nil, nil
+	return jsonResult(wire.List(keys)), nil, nil
 }
 
 func (s *Server) RevokeAPIKey(ctx context.Context, _ *mcpsdk.CallToolRequest, input RevokeAPIKeyInput) (*mcpsdk.CallToolResult, any, error) {
@@ -320,7 +335,7 @@ func (s *Server) ListUsers(ctx context.Context, _ *mcpsdk.CallToolRequest, input
 	if err != nil {
 		return handleAdminError(err)
 	}
-	return jsonResult(users), nil, nil
+	return jsonResult(wire.List(users)), nil, nil
 }
 
 func (s *Server) UpdateUserRole(ctx context.Context, _ *mcpsdk.CallToolRequest, input UpdateUserRoleInput) (*mcpsdk.CallToolResult, any, error) {
@@ -369,7 +384,7 @@ func (s *Server) GetDocTypePolicies(ctx context.Context, _ *mcpsdk.CallToolReque
 	if err != nil {
 		return handleAdminError(err)
 	}
-	return jsonResult(map[string]any{"rows": rows, "effective": eff}), nil, nil
+	return jsonResult(map[string]any{"rows": wire.List(rows), "effective": eff}), nil, nil
 }
 
 func (s *Server) SetDocTypePolicy(ctx context.Context, _ *mcpsdk.CallToolRequest, input SetDocTypePolicyInput) (*mcpsdk.CallToolResult, any, error) {
