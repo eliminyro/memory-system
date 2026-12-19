@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 
+	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
 )
 
@@ -198,4 +200,21 @@ func TestFilterTenantAccess(t *testing.T) {
 			t.Fatalf("got %d, want 0", len(got))
 		}
 	})
+}
+
+// Bug caught: a duplicate email on grant surfaced as a raw DB error (500).
+func TestCreateTenantUserErr_DuplicateEmailIsInputError(t *testing.T) {
+	dup := errors.New(`ERROR: duplicate key value violates unique constraint "idx_tenant_users_email" (SQLSTATE 23505)`)
+	require.ErrorIs(t, createTenantUserErr(dup), apperr.ErrInvalidInput)
+	other := errors.New("connection reset")
+	got := createTenantUserErr(other)
+	require.NotErrorIs(t, got, apperr.ErrInvalidInput)
+	require.ErrorIs(t, got, other)
+}
+
+// Bug caught: mapping the duplicate to an input error hid it from provisioning,
+// which adopts the existing user on an email collision.
+func TestEmailTakenStillClassifiedAsEmailCollision(t *testing.T) {
+	dup := errors.New(`ERROR: duplicate key value violates unique constraint "idx_tenant_users_email" (SQLSTATE 23505)`)
+	require.True(t, isEmailUniqueViolation(createTenantUserErr(dup)))
 }
