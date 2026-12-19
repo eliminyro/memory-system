@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -64,17 +65,31 @@ func BuildArchiveCutoffs(policies map[string]models.EffectivePolicy) map[string]
 	return out
 }
 
+// cutoffValues renders cutoffs with a positive window as a VALUES list of
+// (doc_type, days) plus its bind arguments; ok is false when none qualifies.
+func cutoffValues(cutoffs map[string]int) (list string, args []any, ok bool) {
+	var parts []string
+	for docType, days := range cutoffs {
+		if days <= 0 {
+			continue
+		}
+		parts = append(parts, "(?::text, ?::int)")
+		args = append(args, docType, days)
+	}
+	return strings.Join(parts, ", "), args, len(parts) > 0
+}
+
 // candidateSQL selects a tenant's documents created longer ago than the doc_type
 // window — perishables expire from creation, with no grace and no access reprieve —
 // excluding pinned and archived docs.
 const candidateSQL = `
 	SELECT d.id, d.doc_type, d.category, d.subcategory, d.slug
 	FROM documents d
+	JOIN (VALUES %s) AS c(doc_type, days) ON c.doc_type = d.doc_type
 	WHERE d.tenant_id = ?
-	  AND d.doc_type = ?
 	  AND d.archived_at IS NULL
 	  AND d.pinned = false
-	  AND d.created_at < NOW() - make_interval(days => ?)
+	  AND d.created_at < NOW() - make_interval(days => c.days)
 	ORDER BY d.created_at ASC
 `
 
@@ -96,22 +111,21 @@ func (r *RetentionRepository) Candidates(ctx context.Context, tenantID uuid.UUID
 		Subcategory *string   `gorm:"column:subcategory"`
 		Slug        string    `gorm:"column:slug"`
 	}
-	var out []RetentionCandidate
-	for docType, days := range cutoffs {
-		if days <= 0 {
-			continue
-		}
-		var rows []row
-		if err := r.db.WithContext(ctx).Raw(candidateSQL, tenantID, docType, days).Scan(&rows).Error; err != nil {
-			return nil, fmt.Errorf("retention candidates (%s): %w", docType, err)
-		}
-		for _, rw := range rows {
-			out = append(out, RetentionCandidate{
-				ID:      rw.ID,
-				DocType: rw.DocType,
-				Path:    models.BuildPath(rw.Category, rw.Subcategory, rw.Slug),
-			})
-		}
+	list, args, ok := cutoffValues(cutoffs)
+	if !ok {
+		return nil, nil
+	}
+	var rows []row
+	if err := r.db.WithContext(ctx).Raw(fmt.Sprintf(candidateSQL, list), append(args, tenantID)...).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("retention candidates: %w", err)
+	}
+	out := make([]RetentionCandidate, 0, len(rows))
+	for _, rw := range rows {
+		out = append(out, RetentionCandidate{
+			ID:      rw.ID,
+			DocType: rw.DocType,
+			Path:    models.BuildPath(rw.Category, rw.Subcategory, rw.Slug),
+		})
 	}
 	return out, nil
 }
@@ -199,38 +213,38 @@ type ArchiveResult struct {
 
 // archiveEligibleCond is the archive predicate over documents aliased d: unarchived,
 // unpinned, with at least one section past flagged_at + grace and none fresh. It takes
-// two grace-days arguments.
+// two grace-days expressions, spelled graceDays.
 const archiveEligibleCond = `d.archived_at IS NULL
 	  AND d.pinned = false
 	  AND EXISTS (
 		SELECT 1 FROM sections s
 		WHERE s.document_id = d.id
 		  AND s.flagged_at IS NOT NULL
-		  AND s.flagged_at + make_interval(days => ?) <= NOW()
+		  AND s.flagged_at + make_interval(days => graceDays) <= NOW()
 	  )
 	  AND NOT EXISTS (
 		SELECT 1 FROM sections s
 		WHERE s.document_id = d.id
-		  AND (s.flagged_at IS NULL OR s.flagged_at + make_interval(days => ?) > NOW())
+		  AND (s.flagged_at IS NULL OR s.flagged_at + make_interval(days => graceDays) > NOW())
 	  )`
 
 // archiveCandidateSQL selects a tenant's non-prunable docs with no fresh section
 // left: every section is flagged and past flagged_at + grace (the EXISTS clause
 // requires at least one such section, so a section-less doc is never a candidate).
-const archiveCandidateSQL = `
+var archiveCandidateSQL = `
 	SELECT d.id, d.doc_type, d.category, d.subcategory, d.slug
 	FROM documents d
+	JOIN (VALUES %s) AS c(doc_type, days) ON c.doc_type = d.doc_type
 	WHERE d.tenant_id = ?
-	  AND d.doc_type = ?
-	  AND ` + archiveEligibleCond + `
+	  AND ` + strings.ReplaceAll(archiveEligibleCond, "graceDays", "c.days") + `
 	ORDER BY d.created_at ASC
 `
 
 // stillArchivableSQL re-runs the archive predicate for one locked document.
-const stillArchivableSQL = `
+var stillArchivableSQL = `
 	SELECT count(*) FROM documents d
 	WHERE d.id = ? AND d.tenant_id = ?
-	  AND ` + archiveEligibleCond + `
+	  AND ` + strings.ReplaceAll(archiveEligibleCond, "graceDays", "?") + `
 `
 
 // ArchiveCandidates returns the tenant's archive candidates per archiveCandidateSQL.
@@ -244,22 +258,21 @@ func (r *RetentionRepository) ArchiveCandidates(ctx context.Context, tenantID uu
 		Subcategory *string   `gorm:"column:subcategory"`
 		Slug        string    `gorm:"column:slug"`
 	}
-	var out []ArchiveResult
-	for docType, days := range cutoffs {
-		if days <= 0 {
-			continue
-		}
-		var rows []row
-		if err := r.db.WithContext(ctx).Raw(archiveCandidateSQL, tenantID, docType, days, days).Scan(&rows).Error; err != nil {
-			return nil, fmt.Errorf("archive candidates (%s): %w", docType, err)
-		}
-		for _, rw := range rows {
-			out = append(out, ArchiveResult{
-				ID:      rw.ID,
-				DocType: rw.DocType,
-				Path:    models.BuildPath(rw.Category, rw.Subcategory, rw.Slug),
-			})
-		}
+	list, args, ok := cutoffValues(cutoffs)
+	if !ok {
+		return nil, nil
+	}
+	var rows []row
+	if err := r.db.WithContext(ctx).Raw(fmt.Sprintf(archiveCandidateSQL, list), append(args, tenantID)...).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("archive candidates: %w", err)
+	}
+	out := make([]ArchiveResult, 0, len(rows))
+	for _, rw := range rows {
+		out = append(out, ArchiveResult{
+			ID:      rw.ID,
+			DocType: rw.DocType,
+			Path:    models.BuildPath(rw.Category, rw.Subcategory, rw.Slug),
+		})
 	}
 	return out, nil
 }

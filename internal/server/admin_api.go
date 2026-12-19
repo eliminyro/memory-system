@@ -67,10 +67,10 @@ type instanceConfigStore interface {
 	Update(ctx context.Context, patch models.InstanceConfigPatch) error
 }
 
-// configRefresher reloads the cached global-config snapshot after a write;
-// *globalconfig.Accessor satisfies it.
+// configRefresher reloads the cached global-config snapshot after a write and
+// returns the row it read; *globalconfig.Accessor satisfies it.
 type configRefresher interface {
-	Refresh(ctx context.Context) error
+	Reload(ctx context.Context) (*models.InstanceConfig, error)
 }
 
 // adminOnly refuses non-admins with a clean 403 before dispatch. Service methods
@@ -395,11 +395,7 @@ func (h *adminAPIHandler) patchConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if err := h.globalCfg.Refresh(ctx); err != nil {
-		writeErr(w, err)
-		return
-	}
-	cfg, err := h.instanceConfig.Get(ctx)
+	cfg, err := h.globalCfg.Reload(ctx)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -531,12 +527,10 @@ func enqueueImportShared(w http.ResponseWriter, r *http.Request, jobs importJobS
 		return
 	}
 	// Cap the whole request body: MaxBytesReader makes reads past the limit fail
-	// with *http.MaxBytesError, surfaced below as 413. Passing the same cap as
-	// ParseMultipartForm's maxMemory keeps the file part in memory (no temp-file
-	// spill — the image runs on a read-only rootfs). Parsing the form here also
-	// makes the optional tenant_id field readable via r.FormValue below.
+	// with *http.MaxBytesError, surfaced below as 413. The file part stays in memory
+	// (no temp-file spill — the image runs on a read-only rootfs).
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	archive, err := readArchiveUpload(r, maxUploadBytes)
+	archive, tenantField, err := readArchiveUpload(r)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -548,7 +542,7 @@ func enqueueImportShared(w http.ResponseWriter, r *http.Request, jobs importJobS
 	}
 
 	tenantID := auth.TenantIDFromContext(r.Context())
-	override, err := parseOptionalTenantID(strings.TrimSpace(r.FormValue("tenant_id")))
+	override, err := parseOptionalTenantID(strings.TrimSpace(tenantField))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid tenant_id")
 		return
@@ -579,19 +573,44 @@ func enqueueImportShared(w http.ResponseWriter, r *http.Request, jobs importJobS
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": job.ID, "status": job.Status, "tenant_id": job.TenantID})
 }
 
-// readArchiveUpload extracts the uploaded archive bytes from the "archive"
-// multipart form file. maxMemory bounds in-memory buffering so
-// ParseMultipartForm never spills a part to a temp file.
-func readArchiveUpload(r *http.Request, maxMemory int64) ([]byte, error) {
-	if err := r.ParseMultipartForm(maxMemory); err != nil {
-		return nil, err
-	}
-	file, _, err := r.FormFile("archive")
+// readArchiveUpload streams the multipart body once: the "archive" file part is
+// read straight into memory (no temp file, no second copy) and the optional
+// "tenant_id" form field, falling back to the query string, is returned beside it.
+func readArchiveUpload(r *http.Request) (archive []byte, tenantID string, err error) {
+	mr, err := r.MultipartReader()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	defer func() { _ = file.Close() }()
-	return io.ReadAll(file)
+	var haveArchive bool
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		switch {
+		case part.FormName() == "archive" && part.FileName() != "" && !haveArchive:
+			if archive, err = io.ReadAll(part); err != nil {
+				return nil, "", err
+			}
+			haveArchive = true
+		case part.FormName() == "tenant_id" && part.FileName() == "" && tenantID == "":
+			v, err := io.ReadAll(io.LimitReader(part, 256))
+			if err != nil {
+				return nil, "", err
+			}
+			tenantID = string(v)
+		}
+	}
+	if !haveArchive {
+		return nil, "", http.ErrMissingFile
+	}
+	if tenantID == "" {
+		tenantID = r.URL.Query().Get("tenant_id")
+	}
+	return archive, tenantID, nil
 }
 
 // importStatus returns an import job's state and progress counters. Non-admins

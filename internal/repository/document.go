@@ -143,6 +143,24 @@ func (r *DocumentRepository) ListByIDs(ctx context.Context, ids []uuid.UUID) ([]
 	return docs, err
 }
 
+// ListByIDsInScope returns the live documents with the given ids whose tenant is
+// in tenantIDs, sections preloaded in ordinal order: GetByID for many ids at once.
+func (r *DocumentRepository) ListByIDsInScope(ctx context.Context, tenantIDs, ids []uuid.UUID) ([]models.Document, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var docs []models.Document
+	err := r.db.WithContext(ctx).
+		Where("tenant_id IN ?", tenantIDs).
+		Where("archived_at IS NULL").
+		Where("id IN ?", ids).
+		Preload("Sections", func(db *gorm.DB) *gorm.DB {
+			return db.Order("ordinal ASC")
+		}).
+		Find(&docs).Error
+	return docs, err
+}
+
 // GetByIDIncludingArchived resolves a document by id across the tenant-id set
 // WITHOUT the archived_at filter, so an edge can point at (or supersede) a doc
 // that is already archived. Sections are not preloaded.

@@ -95,6 +95,11 @@ type includeResolver struct {
 	included  []DocumentView
 	manifest  []IncludeRef
 	visits    int
+
+	// Level-batched prefetch; a miss falls back to a per-node query.
+	edgeCache   map[uuid.UUID][]repository.EdgeListItem
+	docCache    map[uuid.UUID]*models.Document // nil value: not readable or gone
+	tenantCache map[uuid.UUID][2]string
 }
 
 // resolveIncludes expands root's outgoing includes into root.Includes (flat,
@@ -109,6 +114,7 @@ func (s *MemoryService) resolveIncludes(ctx context.Context, root *DocumentView,
 		seen:   map[uuid.UUID]bool{root.ID: true},
 		onPath: map[uuid.UUID]bool{root.ID: true},
 	}
+	r.prefetch(root.ID, defaultIncludeDepth)
 	r.walk(root.ID, defaultIncludeDepth)
 	root.Includes = r.included
 	root.IncludeManifest = r.manifest
@@ -143,11 +149,95 @@ func (s *MemoryService) GetDocumentByIDExpanded(ctx context.Context, id uuid.UUI
 	return view, nil
 }
 
-// walk resolves docID's outgoing includes edges in link order, recursing pre-order.
-func (r *includeResolver) walk(docID uuid.UUID, depth int) {
-	edges, err := r.s.edges.ListByDocument(r.ctx, docID, r.scope)
+// prefetch loads the include graph one level at a time (two queries per level plus
+// one for tenant labels) so walk finds its edges and documents in the caches.
+func (r *includeResolver) prefetch(rootID uuid.UUID, depth int) {
+	r.edgeCache = map[uuid.UUID][]repository.EdgeListItem{}
+	r.docCache = map[uuid.UUID]*models.Document{}
+	r.tenantCache = map[uuid.UUID][2]string{}
+	frontier := []uuid.UUID{rootID}
+	tenants := map[uuid.UUID]struct{}{}
+	requested := map[uuid.UUID]bool{}
+	for level := 0; level <= depth && len(frontier) > 0; level++ {
+		edges, err := r.s.edges.ListOutgoingByType(r.ctx, frontier, models.EdgeIncludes, r.scope)
+		if err != nil {
+			break
+		}
+		var children []uuid.UUID
+		for _, id := range frontier {
+			r.edgeCache[id] = edges[id]
+			if level == depth {
+				continue
+			}
+			for _, e := range edges[id] {
+				if !requested[e.OtherDocumentID] && e.OtherDocumentID != rootID {
+					requested[e.OtherDocumentID] = true
+					children = append(children, e.OtherDocumentID)
+				}
+			}
+		}
+		if len(requested) > maxIncludeNodes {
+			break
+		}
+		docs, err := r.s.docs.ListByIDsInScope(r.ctx, r.scope, children)
+		if err != nil {
+			break
+		}
+		for _, id := range children {
+			r.docCache[id] = nil
+		}
+		frontier = frontier[:0]
+		for i := range docs {
+			d := &docs[i]
+			r.docCache[d.ID] = d
+			tenants[d.TenantID] = struct{}{}
+			if d.Scope == nil || strings.TrimSpace(*d.Scope) == "" || scopeMatches(*d.Scope, r.condScope) {
+				frontier = append(frontier, d.ID)
+			}
+		}
+	}
+	r.prefetchTenants(tenants)
+}
+
+func (r *includeResolver) prefetchTenants(ids map[uuid.UUID]struct{}) {
+	if r.s.tenants == nil || len(ids) == 0 {
+		return
+	}
+	list := make([]uuid.UUID, 0, len(ids))
+	for id := range ids {
+		list = append(list, id)
+	}
+	found, err := r.s.tenants.GetByIDs(r.ctx, list)
 	if err != nil {
 		return
+	}
+	for _, t := range found {
+		r.tenantCache[t.ID] = [2]string{t.Name, t.Type}
+	}
+	for _, id := range list {
+		if _, ok := r.tenantCache[id]; !ok {
+			r.tenantCache[id] = [2]string{}
+		}
+	}
+}
+
+func (r *includeResolver) label(id uuid.UUID) (string, string) {
+	if v, ok := r.tenantCache[id]; ok {
+		return v[0], v[1]
+	}
+	name, typ := r.s.tenantLabel(r.ctx, id)
+	r.tenantCache[id] = [2]string{name, typ}
+	return name, typ
+}
+
+// includeEdges returns docID's outgoing includes edges from the prefetch, else one query.
+func (r *includeResolver) includeEdges(docID uuid.UUID) ([]repository.EdgeListItem, bool) {
+	if edges, ok := r.edgeCache[docID]; ok {
+		return edges, true
+	}
+	edges, err := r.s.edges.ListByDocument(r.ctx, docID, r.scope)
+	if err != nil {
+		return nil, false
 	}
 	inc := make([]repository.EdgeListItem, 0, len(edges))
 	for _, e := range edges {
@@ -155,6 +245,16 @@ func (r *includeResolver) walk(docID uuid.UUID, depth int) {
 			inc = append(inc, e)
 		}
 	}
+	return inc, true
+}
+
+// walk resolves docID's outgoing includes edges in link order, recursing pre-order.
+func (r *includeResolver) walk(docID uuid.UUID, depth int) {
+	edges, ok := r.includeEdges(docID)
+	if !ok {
+		return
+	}
+	inc := append([]repository.EdgeListItem(nil), edges...)
 	sort.SliceStable(inc, func(i, j int) bool {
 		if !inc[i].CreatedAt.Equal(inc[j].CreatedAt) {
 			return inc[i].CreatedAt.Before(inc[j].CreatedAt)
@@ -192,14 +292,19 @@ func (r *includeResolver) walk(docID uuid.UUID, depth int) {
 // scope condition. Returns a skip status instead of a view when the target is
 // scope-filtered, archived, or gone.
 func (r *includeResolver) resolveOne(id uuid.UUID) (*DocumentView, string) {
-	doc, err := r.s.docs.GetByID(r.ctx, r.scope, id)
-	if err != nil {
+	doc, cached := r.docCache[id]
+	if !cached {
+		var err error
+		if doc, err = r.s.docs.GetByID(r.ctx, r.scope, id); err != nil {
+			return nil, IncludeSkippedMissing
+		}
+	} else if doc == nil {
 		return nil, IncludeSkippedMissing
 	}
 	if doc.Scope != nil && strings.TrimSpace(*doc.Scope) != "" && !scopeMatches(*doc.Scope, r.condScope) {
 		return nil, IncludeSkippedScope
 	}
-	name, typ := r.s.tenantLabel(r.ctx, doc.TenantID)
+	name, typ := r.label(doc.TenantID)
 	view, err := buildDocumentView(r.s.thresholds, doc)
 	if err != nil {
 		return nil, IncludeSkippedMissing

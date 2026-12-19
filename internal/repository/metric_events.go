@@ -30,6 +30,17 @@ func (r *MetricEventRepository) Append(ctx context.Context, ev *models.MetricEve
 	return nil
 }
 
+// AppendBatch inserts events in batches of up to 200 rows per statement.
+func (r *MetricEventRepository) AppendBatch(ctx context.Context, evs []*models.MetricEvent) error {
+	if len(evs) == 0 {
+		return nil
+	}
+	if err := r.db.WithContext(ctx).CreateInBatches(evs, 200).Error; err != nil {
+		return fmt.Errorf("append metric events: %w", err)
+	}
+	return nil
+}
+
 // MetricCounter is one bounded-cardinality counter cell: the event count for a
 // tenant × doc_type × event_type over a window.
 type MetricCounter struct {

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -208,6 +209,8 @@ type MemoryService struct {
 	// their own transaction (GrantTenantUser) check this to avoid double-wrapping
 	// and to defer atomicity to the caller's tx.
 	inTx bool
+	// adminSeen latches once a system admin exists: only ResetBootstrap, at boot, clears it.
+	adminSeen *atomic.Bool
 	// BootstrapToken is the generated first-run token the HTTP Bootstrap path
 	// compares the caller's token against (constant-time). Set once at startup in
 	// cmd/server/main.go when the instance has no admin yet (design D1); empty means
@@ -381,6 +384,7 @@ func NewMemoryService(
 		history:           history,
 		authz:             authzStore,
 		authzEngine:       engine,
+		adminSeen:         new(atomic.Bool),
 		snippetChars:      defaultSnippetChars,
 		candidatePool:     defaultCandidatePool,
 		fallbackThreshold: defaultFallbackThreshold,
@@ -399,6 +403,7 @@ func (s *MemoryService) seedTuple(ctx context.Context, t authz.Tuple) error {
 	if s.authz == nil {
 		return nil
 	}
+	auth.PoisonRequestMemo(ctx)
 	err := s.authz.Write(ctx, t)
 	if err == nil {
 		return nil
@@ -428,6 +433,11 @@ func (s *MemoryService) authorize(ctx context.Context, objType, objID, relation 
 	if !ok || subj.ID == "" {
 		return false
 	}
+	memo := s.requestMemo(ctx)
+	key := authzCheckKey{objType, objID, relation}
+	if v, ok := memo.Load(key); ok {
+		return v.(bool)
+	}
 	granted, err := s.authzEngine.Check(ctx, objType, objID, relation, subj.Type, subj.ID)
 	if err != nil {
 		slog.Default().Error("authz check errored; denying",
@@ -439,7 +449,35 @@ func (s *MemoryService) authorize(ctx context.Context, objType, objID, relation 
 		)
 		return false
 	}
+	memo.Store(key, granted)
 	return granted
+}
+
+type authzCheckKey struct{ objType, objID, relation string }
+
+type subjectTuplesKey struct{}
+
+// requestMemo returns the per-request authorization memo; nil (no memoising) for
+// transaction-bound services and contexts without one.
+func (s *MemoryService) requestMemo(ctx context.Context) *auth.RequestMemo {
+	if s.inTx {
+		return nil
+	}
+	return auth.MemoFromContext(ctx)
+}
+
+// subjectTuples reads the subject's direct tuples once per request.
+func (s *MemoryService) subjectTuples(ctx context.Context, subj auth.Subject) ([]authz.Tuple, error) {
+	memo := s.requestMemo(ctx)
+	if v, ok := memo.Load(subjectTuplesKey{}); ok {
+		return v.([]authz.Tuple), nil
+	}
+	tuples, err := s.authz.ReadBySubject(ctx, subj.Type, subj.ID)
+	if err != nil {
+		return nil, err
+	}
+	memo.Store(subjectTuplesKey{}, tuples)
+	return tuples, nil
 }
 
 // resolveTenant resolves the effective tenant ID. A tenant_id override is
@@ -633,7 +671,7 @@ func (s *MemoryService) readableTenants(ctx context.Context) ([]uuid.UUID, error
 	if !ok || subj.ID == "" {
 		return out, nil
 	}
-	tuples, err := s.authz.ReadBySubject(ctx, subj.Type, subj.ID)
+	tuples, err := s.subjectTuples(ctx, subj)
 	if err != nil {
 		return nil, err
 	}
@@ -701,7 +739,7 @@ func (s *MemoryService) guestDocRelations(ctx context.Context, overrideID *uuid.
 	if !ok || subj.ID == "" {
 		return nil, nil
 	}
-	tuples, err := s.authz.ReadBySubject(ctx, subj.Type, subj.ID)
+	tuples, err := s.subjectTuples(ctx, subj)
 	if err != nil {
 		return nil, err
 	}
@@ -2341,7 +2379,7 @@ func (s *MemoryService) CreateTenant(ctx context.Context, name, ownerEmail strin
 	var tenant *models.Tenant
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var e error
-		tenant, e = create(s.withTx(tx))
+		tenant, e = create(s.withTx(ctx, tx))
 		return e
 	})
 	if err != nil {
@@ -2398,9 +2436,19 @@ func (s *MemoryService) HasAnyAdmin(ctx context.Context) (bool, error) {
 	if s.authz == nil {
 		return false, nil
 	}
+	latch := s.adminSeen
+	if s.inTx {
+		latch = nil // uncommitted state is never cached
+	}
+	if latch != nil && latch.Load() {
+		return true, nil
+	}
 	tuples, err := s.authz.ReadByObjectRelation(ctx, authz.TypeSystem, authz.SystemObjectID, authz.RelAdmin)
 	if err != nil {
 		return false, err
+	}
+	if latch != nil && len(tuples) > 0 {
+		latch.Store(true)
 	}
 	return len(tuples) > 0, nil
 }
@@ -2409,7 +2457,9 @@ func (s *MemoryService) HasAnyAdmin(ctx context.Context) (bool, error) {
 // and authz store are all bound to tx, so composed lifecycle methods (CreateTenant,
 // CreateAPIKey, seedTuple, HasAnyAdmin) execute inside the caller's transaction
 // rather than on the pooled autocommit connection.
-func (s *MemoryService) withTx(tx *gorm.DB) *MemoryService {
+func (s *MemoryService) withTx(ctx context.Context, tx *gorm.DB) *MemoryService {
+	// A transaction may write tuples; stop memoising authorization for the rest of the request.
+	auth.PoisonRequestMemo(ctx)
 	clone := *s
 	clone.db = tx
 	clone.inTx = true
@@ -2485,7 +2535,7 @@ func (s *MemoryService) Bootstrap(ctx context.Context, token string, spec Bootst
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", bootstrapAdvisoryLockKey).Error; err != nil {
 			return fmt.Errorf("bootstrap: acquire advisory lock: %w", err)
 		}
-		txSvc := s.withTx(tx)
+		txSvc := s.withTx(ctx, tx)
 
 		// One-shot guard, under the lock and on the transaction's connection.
 		already, err := txSvc.HasAnyAdmin(ctx)
@@ -2580,8 +2630,11 @@ func (s *MemoryService) ResetBootstrap(ctx context.Context) error {
 	if s.authz == nil {
 		return fmt.Errorf("reset: authz store not configured")
 	}
+	if s.adminSeen != nil {
+		defer s.adminSeen.Store(false)
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		txSvc := s.withTx(tx)
+		txSvc := s.withTx(ctx, tx)
 
 		adminTuples, err := txSvc.authz.ReadByObjectRelation(ctx, authz.TypeSystem, authz.SystemObjectID, authz.RelAdmin)
 		if err != nil {
@@ -2696,7 +2749,7 @@ func (s *MemoryService) GrantTenantUser(ctx context.Context, email string, tenan
 		if err := tx.Create(tu).Error; err != nil {
 			return fmt.Errorf("create tenant_user: %w", err)
 		}
-		txAuthz := s.withTx(tx).authz
+		txAuthz := s.withTx(ctx, tx).authz
 		if err := txAuthz.Write(ctx, authzseed.TenantMember(tenantID, tu.ID.String())); err != nil {
 			return fmt.Errorf("seed tenant member tuple: %w", err)
 		}
@@ -2764,7 +2817,7 @@ func (s *MemoryService) UpdateTenantUserRole(ctx context.Context, email, role st
 		if err := tx.Model(&models.TenantUser{}).Where("id = ?", tu.ID).Update("role", role).Error; err != nil {
 			return fmt.Errorf("update tenant_user role: %w", err)
 		}
-		txAuthz := s.withTx(tx).authz
+		txAuthz := s.withTx(ctx, tx).authz
 		if tuple, ok := roleElevatedTuple(tu.TenantID, role, tu.ID.String()); ok {
 			if err := txAuthz.Write(ctx, tuple); err != nil {
 				return fmt.Errorf("seed role tuple: %w", err)
@@ -2814,7 +2867,7 @@ func (s *MemoryService) RevokeTenantUser(ctx context.Context, email string) erro
 		if err := tx.Where("id = ?", tu.ID).Delete(&models.TenantUser{}).Error; err != nil {
 			return fmt.Errorf("delete tenant_user: %w", err)
 		}
-		txAuthz := s.withTx(tx).authz
+		txAuthz := s.withTx(ctx, tx).authz
 		if err := txAuthz.Delete(ctx, authzseed.TenantMember(tu.TenantID, tu.ID.String())); err != nil {
 			return fmt.Errorf("remove member tuple: %w", err)
 		}
@@ -2893,7 +2946,7 @@ func (s *MemoryService) accessibleTenants(ctx context.Context, floor string) ([]
 	if !ok || subj.ID == "" {
 		return nil, nil
 	}
-	tuples, err := s.authz.ReadBySubject(ctx, subj.Type, subj.ID)
+	tuples, err := s.subjectTuples(ctx, subj)
 	if err != nil {
 		return nil, err
 	}
@@ -3110,6 +3163,7 @@ func (s *MemoryService) GrantTenantAccess(ctx context.Context, tenantID uuid.UUI
 	if s.authz == nil {
 		return fmt.Errorf("grant tenant access: authz store not configured")
 	}
+	auth.PoisonRequestMemo(ctx)
 	if err := s.authz.Write(ctx, tenantGrantTuple(tenantID, tu.ID.String(), relation)); err != nil {
 		return fmt.Errorf("grant tenant access: %w", err)
 	}
@@ -3132,6 +3186,7 @@ func (s *MemoryService) RevokeTenantAccess(ctx context.Context, tenantID uuid.UU
 	if s.authz == nil {
 		return fmt.Errorf("revoke tenant access: authz store not configured")
 	}
+	auth.PoisonRequestMemo(ctx)
 	if err := s.authz.Delete(ctx, tenantGrantTuple(tenantID, tu.ID.String(), relation)); err != nil {
 		return fmt.Errorf("revoke tenant access: %w", err)
 	}
@@ -3176,6 +3231,7 @@ func (s *MemoryService) GrantDocumentAccess(ctx context.Context, docID uuid.UUID
 	if s.authz == nil {
 		return fmt.Errorf("grant document access: authz store not configured")
 	}
+	auth.PoisonRequestMemo(ctx)
 	if err := s.authz.Write(ctx, documentGrantTuple(docID, tu.ID.String(), relation)); err != nil {
 		return fmt.Errorf("grant document access: %w", err)
 	}
@@ -3202,6 +3258,7 @@ func (s *MemoryService) RevokeDocumentAccess(ctx context.Context, docID uuid.UUI
 	if s.authz == nil {
 		return fmt.Errorf("revoke document access: authz store not configured")
 	}
+	auth.PoisonRequestMemo(ctx)
 	if err := s.authz.Delete(ctx, documentGrantTuple(docID, tu.ID.String(), relation)); err != nil {
 		return fmt.Errorf("revoke document access: %w", err)
 	}
@@ -3515,6 +3572,7 @@ func (s *MemoryService) DeleteTenant(ctx context.Context, id uuid.UUID) error {
 	if id == models.BootstrapTenantID {
 		return fmt.Errorf("%w: cannot delete the bootstrap tenant", apperr.ErrForbidden)
 	}
+	auth.PoisonRequestMemo(ctx)
 	return s.tenants.Delete(ctx, id)
 }
 
@@ -3673,7 +3731,7 @@ func (s *MemoryService) RotateAPIKey(ctx context.Context, keyID uuid.UUID, grace
 		}
 		// Hard-failing, transaction-bound write: a tuple failure rolls back the new key.
 		if s.authz != nil {
-			if err := s.withTx(tx).authz.Write(ctx, authzseed.TenantMember(locked.TenantID, authzseed.APIKeySubjectID(*newKey))); err != nil {
+			if err := s.withTx(ctx, tx).authz.Write(ctx, authzseed.TenantMember(locked.TenantID, authzseed.APIKeySubjectID(*newKey))); err != nil {
 				return fmt.Errorf("seed key member tuple: %w", err)
 			}
 		}
@@ -4072,42 +4130,18 @@ func (s *MemoryService) Resume(ctx context.Context, subcategory *string, overrid
 }
 
 // walkHandoffChain follows continues_from outgoing edges from startID, newest to
-// oldest, collecting up to maxRefs prior refs. The seen-set breaks any cycle so a
-// corrupt chain bounds rather than loops.
+// oldest, collecting up to maxRefs prior refs in one recursive query. A cycle
+// ends the chain, so a corrupt chain bounds rather than loops.
 func (s *MemoryService) walkHandoffChain(ctx context.Context, startID uuid.UUID, maxRefs int, scope []uuid.UUID) []HandoffRef {
-	chain := make([]HandoffRef, 0, maxRefs)
-	seen := map[uuid.UUID]bool{startID: true}
-	current := startID
-	for len(chain) < maxRefs {
-		edges, err := s.edges.ListByDocument(ctx, current, scope)
-		if err != nil {
-			slog.Default().Warn("resume chain walk failed", "document_id", current, "error", err)
-			break
-		}
-		prior, ok := priorHandoffEdge(edges)
-		if !ok || seen[prior.OtherDocumentID] {
-			break
-		}
-		chain = append(chain, HandoffRef{
-			ID:       prior.OtherDocumentID,
-			Path:     prior.OtherDocumentPath,
-			Title:    prior.OtherDocumentTitle,
-			Archived: prior.OtherDocumentArchived,
-		})
-		seen[prior.OtherDocumentID] = true
-		current = prior.OtherDocumentID
+	refs, err := s.edges.ContinuesFromChain(ctx, startID, maxRefs, scope)
+	if err != nil {
+		slog.Default().Warn("resume chain walk failed", "document_id", startID, "error", err)
+	}
+	chain := make([]HandoffRef, 0, len(refs))
+	for _, r := range refs {
+		chain = append(chain, HandoffRef{ID: r.ID, Path: r.Path, Title: r.Title, Archived: r.Archived})
 	}
 	return chain
-}
-
-// priorHandoffEdge returns the outgoing continues_from edge (the prior handoff).
-func priorHandoffEdge(edges []repository.EdgeListItem) (repository.EdgeListItem, bool) {
-	for _, e := range edges {
-		if e.EdgeType == models.EdgeContinuesFrom && e.Direction == "outgoing" {
-			return e, true
-		}
-	}
-	return repository.EdgeListItem{}, false
 }
 
 // DeleteEdge removes an edge, gated by editor on its source doc under the member

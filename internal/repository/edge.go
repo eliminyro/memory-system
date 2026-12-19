@@ -140,3 +140,91 @@ func (r *EdgeRepository) ListIncomingByType(ctx context.Context, targetID uuid.U
 	}
 	return ids, nil
 }
+
+// OutgoingEdgeItem is one outgoing edge of SourceDocumentID, shaped like the
+// outgoing rows of ListByDocument.
+type OutgoingEdgeItem struct {
+	SourceDocumentID uuid.UUID
+	EdgeListItem
+}
+
+// ListOutgoingByType returns, for every docID in one query, its outgoing edges of
+// edgeType whose target is gone or in readTenants (same scoping as ListByDocument).
+func (r *EdgeRepository) ListOutgoingByType(ctx context.Context, docIDs []uuid.UUID, edgeType string, readTenants []uuid.UUID) (map[uuid.UUID][]EdgeListItem, error) {
+	out := make(map[uuid.UUID][]EdgeListItem, len(docIDs))
+	if len(docIDs) == 0 {
+		return out, nil
+	}
+	const sql = `
+		SELECT e.source_document_id,
+		       e.id AS edge_id, e.edge_type, 'outgoing' AS direction,
+		       e.target_document_id AS other_document_id,
+		       d.category || '/' || COALESCE(d.subcategory || '/', '') || d.slug AS other_document_path,
+		       COALESCE(d.title, '') AS other_document_title,
+		       (d.archived_at IS NOT NULL) AS other_document_archived,
+		       e.actor_subject, e.created_at
+		FROM document_edges e
+		LEFT JOIN documents d ON d.id = e.target_document_id
+		WHERE e.source_document_id IN ?
+		  AND e.edge_type = ?
+		  AND (d.id IS NULL OR d.tenant_id IN ?)
+		ORDER BY e.created_at DESC
+	`
+	var rows []OutgoingEdgeItem
+	if err := r.db.WithContext(ctx).Raw(sql, docIDs, edgeType, readTenants).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("list outgoing edges by type: %w", err)
+	}
+	for _, row := range rows {
+		out[row.SourceDocumentID] = append(out[row.SourceDocumentID], row.EdgeListItem)
+	}
+	return out, nil
+}
+
+// ChainRef is one prior document in a continues_from chain.
+type ChainRef struct {
+	ID       uuid.UUID
+	Path     string
+	Title    string
+	Archived bool
+}
+
+// ContinuesFromChain follows the newest outgoing continues_from edge from startID
+// in one recursive query, up to maxRefs steps, stopping at a cycle or when the
+// next target is outside readTenants.
+func (r *EdgeRepository) ContinuesFromChain(ctx context.Context, startID uuid.UUID, maxRefs int, readTenants []uuid.UUID) ([]ChainRef, error) {
+	if maxRefs <= 0 {
+		return nil, nil
+	}
+	const sql = `
+		WITH RECURSIVE chain(step, doc_id, seen) AS (
+			SELECT 0, ?::uuid, ARRAY[?::uuid]
+			UNION ALL
+			SELECT c.step + 1, nxt.target_document_id, c.seen || nxt.target_document_id
+			FROM chain c
+			CROSS JOIN LATERAL (
+				SELECT e.target_document_id
+				FROM document_edges e
+				LEFT JOIN documents d ON d.id = e.target_document_id
+				WHERE e.source_document_id = c.doc_id
+				  AND e.edge_type = ?
+				  AND (d.id IS NULL OR d.tenant_id IN ?)
+				ORDER BY e.created_at DESC, e.id
+				LIMIT 1
+			) nxt
+			WHERE c.step < ? AND NOT (nxt.target_document_id = ANY(c.seen))
+		)
+		SELECT c.doc_id AS id,
+		       d.category || '/' || COALESCE(d.subcategory || '/', '') || d.slug AS path,
+		       COALESCE(d.title, '') AS title,
+		       (d.archived_at IS NOT NULL) AS archived
+		FROM chain c
+		LEFT JOIN documents d ON d.id = c.doc_id
+		WHERE c.step > 0
+		ORDER BY c.step
+	`
+	var refs []ChainRef
+	if err := r.db.WithContext(ctx).Raw(sql, startID, startID, models.EdgeContinuesFrom, readTenants, maxRefs).Scan(&refs).Error; err != nil {
+		return nil, fmt.Errorf("continues_from chain: %w", err)
+	}
+	return refs, nil
+}

@@ -194,24 +194,22 @@ func (s *Scanner) scanTenant(ctx context.Context, tenantID uuid.UUID, stats *Sca
 	if err != nil {
 		return err
 	}
+	entries := make([]*models.CleanupQueue, 0, len(pairs))
 	for _, p := range pairs {
-		stats.PairsFound++
-		inserted, err := s.queue.Upsert(ctx, &models.CleanupQueue{
+		entries = append(entries, &models.CleanupQueue{
 			TenantID:   tenantID,
 			DocAID:     p.DocAID,
 			DocBID:     p.DocBID,
 			Similarity: p.Similarity,
 		})
-		if err != nil {
-			s.logger.Warn("cleanup scan: upsert failed", "pair", p, "error", err)
-			stats.Errors++
-			continue
-		}
-		if inserted {
-			stats.PairsInserted++
-		} else {
-			stats.PairsSkipped++
-		}
+	}
+	stats.PairsFound += len(entries)
+	inserted, failed, err := s.queue.UpsertBatch(ctx, entries)
+	stats.PairsInserted += inserted
+	stats.PairsSkipped += len(entries) - inserted
+	if err != nil {
+		s.logger.Warn("cleanup scan: upsert failed", "tenant_id", tenantID, "pairs_failed", failed, "error", err)
+		stats.Errors++
 	}
 	return nil
 }
@@ -264,23 +262,24 @@ func (s *Scanner) archiveSweep(ctx context.Context, tenants []models.Tenant, sta
 	}
 }
 
-// emitCleanupEvents appends one cleanup metric event per evicted doc, best-effort
+// emitCleanupEvents appends one cleanup metric event per evicted doc in one batch, best-effort
 // and only for a metrics-enabled tenant — an append error never affects the sweep.
 func (s *Scanner) emitCleanupEvents(ctx context.Context, tenant models.Tenant, deleted []repository.RetentionDeletion) {
 	if s.metrics == nil || !tenant.MetricsEnabled {
 		return
 	}
+	evs := make([]*models.MetricEvent, 0, len(deleted))
 	for _, d := range deleted {
 		id := d.ID
-		ev := &models.MetricEvent{
+		evs = append(evs, &models.MetricEvent{
 			EventType: models.MetricEventCleanup,
 			TenantID:  tenant.ID,
 			DocID:     &id,
 			DocType:   d.DocType,
-		}
-		if err := s.metrics.Append(ctx, ev); err != nil {
-			s.logger.Warn("retention sweep: cleanup metric append failed", "tenant_id", tenant.ID, "error", err)
-		}
+		})
+	}
+	if err := s.metrics.AppendBatch(ctx, evs); err != nil {
+		s.logger.Warn("retention sweep: cleanup metric append failed", "tenant_id", tenant.ID, "error", err)
 	}
 }
 

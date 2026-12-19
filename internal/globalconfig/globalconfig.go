@@ -74,6 +74,19 @@ func (a *Accessor) Load(ctx context.Context) error {
 	return nil
 }
 
+// Reload loads instance_config once, swaps in the snapshot and returns the row.
+func (a *Accessor) Reload(ctx context.Context) (*models.InstanceConfig, error) {
+	cfg, err := a.loader.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	next := snapshotFrom(cfg)
+	if prev := a.snap.Swap(next); *prev != *next {
+		a.notify()
+	}
+	return cfg, nil
+}
+
 // Subscribe returns a channel that receives a signal after any Load that changed
 // the snapshot, whichever replica wrote it. Signals coalesce (buffer of one).
 func (a *Accessor) Subscribe() <-chan struct{} {
