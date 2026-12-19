@@ -99,6 +99,8 @@ func (s *MemoryService) MergeDocuments(
 		ordered = append(ordered, id)
 	}
 
+	// Read before the tx: inside it this would take a second pool connection.
+	recordHistory := s.historyEnabledFor(ctx, tid)
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txDocs := repository.NewDocumentRepository(tx)
 
@@ -178,7 +180,7 @@ func (s *MemoryService) MergeDocuments(
 			return fmt.Errorf("delete loser doc: %w", err)
 		}
 
-		if s.historyEnabledFor(ctx, tid) {
+		if recordHistory {
 			subj, email := s.actorFields(ctx)
 			for _, ev := range []struct {
 				doc *models.Document

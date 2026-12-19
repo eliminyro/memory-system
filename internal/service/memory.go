@@ -1915,31 +1915,34 @@ func (s *MemoryService) DeleteDocument(ctx context.Context, category string, sub
 		return err
 	}
 
+	// Authorization and the history toggle read through the pool, so they run before
+	// the transaction: inside it they would need a second connection while holding
+	// one (and a row lock), which deadlocks once the pool is full of such callers.
+	pre, err := s.docs.GetByPath(ctx, repository.ReadTenants(tid), tid, category, subcategory, slug)
+	if err != nil {
+		return err
+	}
+	// The fetch spans the common pool too, so a foreign (non-tid) doc still
+	// needs manager+ on its OWNING tenant — never a mere member/editor.
+	if !s.CanManageTenant(ctx, pre.TenantID) {
+		return fmt.Errorf("%w: manager grant required to delete document", apperr.ErrForbidden)
+	}
+	recordHistory := s.historyEnabledFor(ctx, pre.TenantID)
+
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txDocs := repository.NewDocumentRepository(tx)
 		txSections := repository.NewSectionRepository(tx)
 
-		doc, err := txDocs.GetByPath(ctx, repository.ReadTenants(tid), tid, category, subcategory, slug)
-		if err != nil {
-			return err
-		}
-		// The fetch spans the common pool too, so a foreign (non-tid) doc still
-		// needs manager+ on its OWNING tenant — never a mere member/editor.
-		if !s.CanManageTenant(ctx, doc.TenantID) {
-			return fmt.Errorf("%w: manager grant required to delete document", apperr.ErrForbidden)
-		}
-
 		// Lock, then re-read so the snapshot and the delete see the same sections.
-		if _, err := txDocs.LockByID(ctx, doc.ID); err != nil {
+		if _, err := txDocs.LockByID(ctx, pre.ID); err != nil {
 			return fmt.Errorf("lock document: %w", err)
 		}
-		doc, err = txDocs.GetByID(ctx, repository.ReadTenants(doc.TenantID), doc.ID)
+		doc, err := txDocs.GetByID(ctx, repository.ReadTenants(pre.TenantID), pre.ID)
 		if err != nil {
 			return err
 		}
 
 		// Snapshot the whole doc (preloaded sections) BEFORE the rows are gone.
-		recordHistory := s.historyEnabledFor(ctx, doc.TenantID)
 		var beforeSnap *string
 		if recordHistory {
 			beforeSnap = docBeforeSnapshot(doc)
@@ -3887,6 +3890,8 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 	}
 
 	var result EdgeResult
+	// Read before the tx: inside it this would take a second pool connection.
+	recordSupersede := edgeType == models.EdgeSupersedes && s.historyEnabledFor(ctx, target.TenantID)
 	// Every edge type locks both documents and inserts in one tx. Supersedes also
 	// archives and purges the target there, so a committed edge implies a committed
 	// archive. An existing edge skips the archive; ArchiveByID no-ops an archived target.
@@ -3905,7 +3910,7 @@ func (s *MemoryService) CreateEdge(ctx context.Context, sourceID, targetID uuid.
 		if wasNew && edgeType == models.EdgeSupersedes {
 			// Snapshot the live target (archived ones are already purged) before its
 			// sections go, so the supersede is recoverable from history.
-			if live, gerr := txDocs.GetByID(ctx, repository.ReadTenants(target.TenantID), targetID); gerr == nil && s.historyEnabledFor(ctx, target.TenantID) {
+			if live, gerr := txDocs.GetByID(ctx, repository.ReadTenants(target.TenantID), targetID); gerr == nil && recordSupersede {
 				actor, email := s.actorFields(ctx)
 				s.logMutationTx(ctx, tx, repository.MutationEvent{
 					TenantID:     target.TenantID,

@@ -90,7 +90,7 @@ func TestImportJobRepository_SweepSparesHeartbeatingJob(t *testing.T) {
 }
 
 // TestImportJobRepository_HeartbeatAndRequeue covers the two writes a worker makes
-// on a claimed job: Heartbeat moves heartbeat_at, and Requeue returns the job to
+// on a running job: Heartbeat moves heartbeat_at, and Requeue returns the job to
 // queued with cleared counters (a shutdown mid-import). Both reject a job that is
 // no longer running.
 func TestImportJobRepository_HeartbeatAndRequeue(t *testing.T) {
@@ -99,16 +99,12 @@ func TestImportJobRepository_HeartbeatAndRequeue(t *testing.T) {
 	ctx := context.Background()
 	tenant := uuid.New()
 
-	job := &models.ImportJob{TenantID: tenant, Status: models.ImportJobStatusQueued, Archive: []byte("a")}
+	// Created already running: ClaimNext would take whichever queued job is oldest,
+	// which on a shared database may belong to another test.
+	job := &models.ImportJob{TenantID: tenant, Status: models.ImportJobStatusRunning, Archive: []byte("a")}
 	require.NoError(t, repo.Create(ctx, job))
-	claimed, err := repo.ClaimNext(ctx)
-	require.NoError(t, err)
-	require.Equal(t, job.ID, claimed.ID)
 
 	var hb *time.Time
-	require.NoError(t, db.Raw("SELECT heartbeat_at FROM import_jobs WHERE id = ?", job.ID).Scan(&hb).Error)
-	require.NotNil(t, hb, "claiming must start the heartbeat")
-
 	require.NoError(t, db.Exec("UPDATE import_jobs SET heartbeat_at = ? WHERE id = ?", time.Now().Add(-time.Hour), job.ID).Error)
 	require.NoError(t, repo.Heartbeat(ctx, job.ID))
 	require.NoError(t, db.Raw("SELECT heartbeat_at FROM import_jobs WHERE id = ?", job.ID).Scan(&hb).Error)
