@@ -9,11 +9,8 @@
 // Everything on the page is derived from one signal — oauth_configured from
 // GET /bootstrap/config.json. An always-visible status block reports it, and a
 // pair of CSP-safe mode tabs ("MCP tokens" / "OAuth") present the same request
-// two ways. The admin key is always issued; admin_email is sent only when the
-// operator supplied it AND OAuth is configured. There is exactly ONE
-// #bootstrap-admin-email input in the DOM: it lives in the OAuth panel and is
-// physically relocated into the tokens panel when the "also enable OAuth"
-// toggle is on, so there is never a duplicate id or a second submitted value.
+// two ways. The admin key is always issued, and admin_email is always required:
+// the key belongs to that admin user.
 
 function el(tag, attrs = {}, ...kids) {
   const n = document.createElement(tag);
@@ -31,34 +28,10 @@ const tokensBtn = document.getElementById("tab-tokens");
 const oauthBtn = document.getElementById("tab-oauth");
 const panelTokens = document.getElementById("panel-tokens");
 const panelOauth = document.getElementById("panel-oauth");
-const enableOAuthCheckbox = document.getElementById("bootstrap-enable-oauth");
-const enableOAuthNote = document.getElementById("bootstrap-enable-oauth-note");
 const oauthInfo = document.getElementById("bootstrap-oauth-info");
-const emailField = document.getElementById("bootstrap-email-field");
-const oauthEmailSlot = document.getElementById("oauth-email-slot");
-const tokensEmailSlot = document.getElementById("tokens-email-slot");
 
 let oauthConfigured = false;
 let activeTab = "tokens";
-
-// placeEmailField keeps the single admin-email field in the right panel and
-// governs its visibility. When OAuth is configured it belongs in whichever
-// panel the operator is looking at (the OAuth panel, or the tokens panel when
-// the "also enable OAuth" toggle is on); otherwise it stays parked and hidden.
-function placeEmailField() {
-  if (!oauthConfigured) {
-    oauthEmailSlot.appendChild(emailField);
-    emailField.hidden = true;
-    return;
-  }
-  if (activeTab === "tokens" && enableOAuthCheckbox.checked) {
-    tokensEmailSlot.appendChild(emailField);
-    emailField.hidden = false;
-  } else {
-    oauthEmailSlot.appendChild(emailField);
-    emailField.hidden = activeTab !== "oauth";
-  }
-}
 
 // selectTab toggles the two panels and gives the active tab a primary-button
 // look. It is wired via addEventListener (no inline handlers) to stay CSP-safe.
@@ -73,7 +46,6 @@ function selectTab(name) {
   oauthBtn.className = "tab";
   tokensBtn.setAttribute("aria-selected", String(onTokens));
   oauthBtn.setAttribute("aria-selected", String(!onTokens));
-  placeEmailField();
 }
 
 // loadConfig fetches whether OAuth login is configured on this instance
@@ -103,14 +75,8 @@ async function loadConfig() {
     }),
   );
 
-  // Tokens panel: the "also enable OAuth" toggle only works when OAuth is
-  // actually configured; otherwise it is disabled with an explanatory note.
-  enableOAuthCheckbox.disabled = !oauthConfigured;
-  if (!oauthConfigured) enableOAuthCheckbox.checked = false;
-  enableOAuthNote.hidden = oauthConfigured;
-
-  // OAuth panel: the founding admin-email field when configured, otherwise
-  // informational copy on which env vars to set and restart.
+  // OAuth panel: nothing extra when configured, otherwise informational copy on
+  // which env vars to set and restart.
   if (oauthConfigured) {
     oauthInfo.hidden = true;
   } else {
@@ -215,7 +181,6 @@ function showSuccess(resp, adminEmail) {
 
 tokensBtn.addEventListener("click", () => selectTab("tokens"));
 oauthBtn.addEventListener("click", () => selectTab("oauth"));
-enableOAuthCheckbox.addEventListener("change", placeEmailField);
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -227,12 +192,14 @@ form.addEventListener("submit", async (e) => {
   // when non-empty, letting the server derive a default otherwise.
   const tenantName = document.getElementById("bootstrap-tenant-name").value.trim();
   if (tenantName) body.tenant_name = tenantName;
-  // Send admin_email only when the single field is present, visible, and
-  // non-empty AND OAuth is configured — matching shouldSeedAdminEmail server-side.
-  if (oauthConfigured && !emailField.hidden) {
-    const email = document.getElementById("bootstrap-admin-email").value.trim();
-    if (email) body.admin_email = email;
+  // The admin email is required: the setup key belongs to that user.
+  const email = document.getElementById("bootstrap-admin-email").value.trim();
+  if (!email) {
+    showError("An admin email is required.");
+    submitBtn.disabled = false;
+    return;
   }
+  body.admin_email = email;
 
   try {
     const res = await fetch("/bootstrap", {

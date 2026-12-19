@@ -23,9 +23,12 @@ type APIKey struct {
 	// never used. Admin listing uses it to spot stale keys.
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 
-	// SubjectID pins the key to a unified authz subject. NULL = tenant service
+	// SubjectID binds the key to a user. NULL = legacy tenant service
 	// principal ("svc:<tenant_id>"); set = resolved subject id per request.
 	SubjectID *string `gorm:"size:255;index" json:"subject_id,omitempty"`
+
+	// SetupKey marks the key Bootstrap issued; ResetBootstrap deletes only such keys.
+	SetupKey bool `gorm:"not null;default:false" json:"-"`
 
 	Tenant *Tenant `gorm:"foreignKey:TenantID" json:"tenant,omitempty"`
 }

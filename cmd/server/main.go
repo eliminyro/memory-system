@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/eliminyro/authlet/pkg/idp"
-	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/eliminyro/memory-system/internal/auth"
@@ -48,18 +47,24 @@ func selfCheckBootstrapAdmins(ctx context.Context, engine *authz.Engine, db *gor
 	}
 	configured := 0
 	for _, email := range emails {
+		email = strings.ToLower(strings.TrimSpace(email))
 		if email == "" {
 			continue
 		}
 		configured++
-		var tu models.TenantUser
-		if err := db.WithContext(ctx).Where("email = ?", email).Limit(1).Find(&tu).Error; err != nil {
+		found, err := authzseed.FindUserByEmail(ctx, db, email)
+		if errors.Is(err, authzseed.ErrAmbiguousEmail) {
+			logger.Error("admin self-check: several users match this email, skipping", "email", email)
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("self-check: lookup admin %q: %w", email, err)
 		}
-		if tu.ID == uuid.Nil {
+		if found == nil {
 			logger.Warn("admin self-check: no tenant_user row yet, skipping", "email", email)
 			continue
 		}
+		tu := *found
 		ok, err := engine.Check(ctx, authz.TypeSystem, authz.SystemObjectID, authz.RelAdmin, authz.TypeUser, tu.ID.String())
 		if err != nil {
 			return fmt.Errorf("self-check: admin Check for %q errored: %w", email, err)
@@ -294,7 +299,7 @@ func main() {
 
 	// Bootstrap the admin allowlist into system:memory#admin tuples. Startup-only,
 	// idempotent, skips emails with no tenant_user row.
-	if err := authzseed.BootstrapAdmins(context.Background(), authzStore, db, allowedEmails, slog.Default()); err != nil {
+	if err := authzseed.BootstrapAdmins(context.Background(), authzStore, db, allowedEmails, slog.Default(), authzseed.WithOAuthConfigured(cfg.AuthletEnabled())); err != nil {
 		slog.Error("failed to bootstrap admin tuples", "error", err)
 		os.Exit(1)
 	}

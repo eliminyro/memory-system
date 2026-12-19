@@ -76,7 +76,9 @@ func TestGrantAwareDeleteRequiresManager(t *testing.T) {
 	// Admin still deletes via override; own-tenant delete still works.
 	docX, _ := f.storeDoc(t, adminCtx, &models.BootstrapTenantID)
 	require.NoError(t, f.svc.DeleteDocumentByID(adminCtx, docX, &models.BootstrapTenantID), "admin deletes common doc")
-	require.NoError(t, f.svc.DeleteDocumentByID(memberCtx, f.docA, nil), "own-tenant delete works")
+	require.ErrorIs(t, f.svc.DeleteDocumentByID(memberCtx, f.docA, nil), apperr.ErrInvalidInput, "own-tenant delete needs manager")
+	require.NoError(t, f.store.Write(ctx, authzseed.TenantManager(f.tenantA, f.subjA)))
+	require.NoError(t, f.svc.DeleteDocumentByID(memberCtx, f.docA, nil), "own-tenant manager delete works")
 }
 
 // TestGrantAwareMergeStaysAdminOnly: an out-of-scope op (merge) still refuses a

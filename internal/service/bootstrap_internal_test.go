@@ -1,27 +1,61 @@
 package service
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"testing"
 
-// TestShouldSeedAdminEmail covers the admin-email seeding decision (design D4)
-// as a pure predicate — no database. An email is seeded only when it is supplied
-// AND the OAuth login path is configured; every other combination is ignored.
-func TestShouldSeedAdminEmail(t *testing.T) {
+	"github.com/eliminyro/memory-system/internal/auth"
+	"github.com/eliminyro/memory-system/internal/authz"
+	apperr "github.com/eliminyro/memory-system/internal/errors"
+)
+
+// Setup needs a real admin email: the setup key belongs to that user. Anything
+// that is not an address is refused as an input error before any provisioning.
+func TestNormalizeAdminEmail(t *testing.T) {
 	cases := []struct {
-		name            string
-		email           string
-		oauthConfigured bool
-		want            bool
+		in      string
+		want    string
+		wantErr bool
 	}{
-		{"email set + oauth configured", "admin@example.test", true, true},
-		{"email set + oauth off is ignored", "admin@example.test", false, false},
-		{"email omitted + oauth configured", "", true, false},
-		{"email omitted + oauth off", "", false, false},
+		{"admin@example.test", "admin@example.test", false},
+		{"  admin@example.test ", "admin@example.test", false},
+		{"Admin@Example.TEST", "admin@example.test", false},
+		{"Alice <Alice@Example.test>", "alice@example.test", false},
+		{"", "", true},
+		{"   ", "", true},
+		{"no-at-sign", "", true},
+		{"a@@example.test", "", true},
+		{"a@b@example.test", "", true},
+		{"a b@example.test", "", true},
+		{"ädmin@example.test", "", true},
+		{"admin@exämple.test", "", true},
+		{"@example.test", "", true},
+		{"admin@", "", true},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := shouldSeedAdminEmail(c.email, c.oauthConfigured); got != c.want {
-				t.Errorf("shouldSeedAdminEmail(%q, %v) = %v, want %v", c.email, c.oauthConfigured, got, c.want)
+		got, err := normalizeAdminEmail(c.in)
+		if c.wantErr {
+			if !errors.Is(err, apperr.ErrInvalidInput) {
+				t.Errorf("normalizeAdminEmail(%q) err = %v, want ErrInvalidInput", c.in, err)
 			}
-		})
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("normalizeAdminEmail(%q) = %q, %v; want %q", c.in, got, err, c.want)
+		}
+	}
+}
+
+// Bootstrap without an email is refused before it touches the database (the
+// service has no DB wired, so any provisioning attempt would panic).
+func TestBootstrap_RefusesWithoutAdminEmail(t *testing.T) {
+	svc := &MemoryService{authz: authz.NewMemoryStore()}
+	_, key, err := svc.Bootstrap(auth.WithLocalAdmin(context.Background()), "", BootstrapSpec{TenantName: "x"})
+	if !errors.Is(err, apperr.ErrInvalidInput) {
+		t.Fatalf("err = %v, want ErrInvalidInput", err)
+	}
+	if key != nil {
+		t.Fatalf("no key may be issued, got %+v", key)
 	}
 }

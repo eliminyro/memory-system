@@ -9,17 +9,18 @@ import (
 	"mime"
 	"net/http"
 
+	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/service"
 )
 
-// bootstrapRequest is the POST /bootstrap body (design D3/D4): a token, an
-// optional admin email, and an optional founding tenant name. An empty
+// bootstrapRequest is the POST /bootstrap body (design D3/D4): a token, the
+// required admin email, and an optional founding tenant name. An empty
 // tenant_name lets service.Bootstrap derive a default (spec: *Missing name
 // falls back to a default*); the key label still defaults server-side inside
 // BootstrapSpec.
 type bootstrapRequest struct {
 	Token      string `json:"token"`
-	AdminEmail string `json:"admin_email,omitempty"`
+	AdminEmail string `json:"admin_email"`
 	TenantName string `json:"tenant_name,omitempty"`
 }
 
@@ -76,6 +77,8 @@ func bootstrapPostHandler(memory *service.MemoryService) http.HandlerFunc {
 				writeError(w, http.StatusForbidden, "invalid or missing bootstrap token — paste the exact one-time token from the server's startup logs (docker logs); it is regenerated every boot")
 			case errors.Is(err, service.ErrAlreadyBootstrapped):
 				writeError(w, http.StatusConflict, "already bootstrapped")
+			case errors.Is(err, apperr.ErrInvalidInput):
+				writeError(w, http.StatusBadRequest, err.Error())
 			default:
 				slog.Error("bootstrap: internal error", "error", err)
 				writeError(w, http.StatusInternalServerError, "internal error")

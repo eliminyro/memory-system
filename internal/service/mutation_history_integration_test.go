@@ -57,6 +57,7 @@ func newHistoryFixture(t *testing.T, wireHistory bool) *historyFixture {
 		cfgRepo,
 		histArg,
 		store,
+		service.WithEdgeRepository(repository.NewEdgeRepository(db)),
 	)
 	return &historyFixture{db: db, store: store, svc: svc, cfgRepo: cfgRepo, histRepo: histRepo}
 }
@@ -77,6 +78,8 @@ func (f *historyFixture) mkTenant(t *testing.T, typ string) (uuid.UUID, string, 
 	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantSystemEdge(ten.ID)))
 	subj := "user-" + uuid.NewString()
 	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantMember(ten.ID, subj)))
+	// Own-tenant deletes need the manager floor.
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(ten.ID, subj)))
 	ctx := auth.WithEmail(ctxFor(ten.ID, subj), subj+"@example.test")
 	return ten.ID, subj, ctx
 }

@@ -230,6 +230,7 @@ func TestIncludes_GrantedPromptResolves(t *testing.T) {
 // TestIncludes_ArchivedSkipped: an archived include target is skipped_missing.
 func TestIncludes_ArchivedSkipped(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	root := mkIncDoc(t, f, ctx, "learnings", nil, "inc-root", "root", nil)
 	a := mkIncDoc(t, f, ctx, "learnings", nil, "inc-a", "aaa", nil)

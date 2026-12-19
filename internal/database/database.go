@@ -440,29 +440,6 @@ func migrateInTx(tx *gorm.DB, provider, model string, dimensions int, corpusPopu
 		return fmt.Errorf("personal-owner backfill (stale admin tuples): %w", err)
 	}
 
-	// Revoke the residual system#admin left on personal tenants' service principals
-	// by a pre-owner-role deploy's seedAdminServicePrincipals (granted while personal
-	// owners were role=admin). Now that owners are `owner`, it no longer re-derives,
-	// but the tuple persists and would make an owner-minted svc:<tenant> key a global
-	// admin. Delete it — EXCEPT where an actual API key still resolves to that svc
-	// principal (nil or explicit svc subject): that is the founding/bootstrap admin
-	// key (or an operator-created svc key) and must keep its reach. Idempotent.
-	if err := tx.Exec(
-		`DELETE FROM relation_tuples rt
-		 WHERE rt.object_type = ? AND rt.object_id = ? AND rt.relation = ? AND rt.subject_type = ?
-		   AND rt.subject_id LIKE 'svc:%'
-		   AND substring(rt.subject_id FROM 5) IN (SELECT id::text FROM tenants WHERE type = ?)
-		   AND NOT EXISTS (
-		     SELECT 1 FROM api_keys k
-		     WHERE k.tenant_id::text = substring(rt.subject_id FROM 5)
-		       AND (k.subject_id IS NULL OR k.subject_id = rt.subject_id)
-		   )`,
-		authz.TypeSystem, authz.SystemObjectID, authz.RelAdmin, authz.TypeUser,
-		models.TenantTypePersonal,
-	).Error; err != nil {
-		return fmt.Errorf("personal-owner backfill (residual svc system#admin): %w", err)
-	}
-
 	return nil
 }
 

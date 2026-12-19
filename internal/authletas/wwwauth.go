@@ -7,15 +7,22 @@ import "net/http"
 // legacy API-key path (BearerMW emits its own) so first-contact MCP clients can
 // always discover the AS.
 func (w *Wiring) WWWAuth401() func(http.Handler) http.Handler {
-	challenge := `Bearer realm="MCP"`
-	if w.prmURL != "" {
-		challenge += `, resource_metadata="` + w.prmURL + `"`
-	}
+	challenge := w.challenge()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			next.ServeHTTP(&challengeWriter{ResponseWriter: rw, challenge: challenge}, r)
 		})
 	}
+}
+
+// challenge is the WWW-Authenticate value for 401s, with the protected-resource
+// metadata URL when configured.
+func (w *Wiring) challenge() string {
+	c := `Bearer realm="MCP"`
+	if w.prmURL != "" {
+		c += `, resource_metadata="` + w.prmURL + `"`
+	}
+	return c
 }
 
 type challengeWriter struct {

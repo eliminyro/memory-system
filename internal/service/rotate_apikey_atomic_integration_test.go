@@ -23,7 +23,7 @@ func TestRotateAPIKey_HappyPath(t *testing.T) {
 	ctx := auth.WithLocalAdmin(context.Background())
 	validator := auth.NewAPIKeyValidator(db)
 
-	tenant, err := svc.CreateTenant(ctx, "rot-atomic-"+uuid.NewString(), "", models.TenantTypePersonal)
+	tenant, err := svc.CreateTenant(ctx, "rot-atomic-"+uuid.NewString(), "o-"+uuid.NewString()+"@example.com", models.TenantTypePersonal)
 	require.NoError(t, err)
 
 	oldPlain, oldKey, err := svc.CreateAPIKey(ctx, tenant.ID, "k", nil, nil)
@@ -52,7 +52,7 @@ func TestRotateAPIKey_RetireFailureRollsBack(t *testing.T) {
 	svc := newAdminTestSvc(db, store)
 	ctx := auth.WithLocalAdmin(context.Background())
 
-	tenant, err := svc.CreateTenant(ctx, "rot-rollback-"+uuid.NewString(), "", models.TenantTypePersonal)
+	tenant, err := svc.CreateTenant(ctx, "rot-rollback-"+uuid.NewString(), "o-"+uuid.NewString()+"@example.com", models.TenantTypePersonal)
 	require.NoError(t, err)
 
 	_, oldKey, err := svc.CreateAPIKey(ctx, tenant.ID, "k", nil, nil)

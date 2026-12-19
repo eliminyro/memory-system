@@ -3,11 +3,13 @@
 package service_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eliminyro/memory-system/internal/authzseed"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
 )
@@ -26,6 +28,7 @@ func tombstoneSectionCount(t *testing.T, f *authzFixture, docID uuid.UUID) int64
 // TestEdgeSupersede_RollbackOnFailure); the successor keeps its own content.
 func TestTombstone_SupersedePurgesTargetSections(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	successor, _ := f.storeDoc(t, ctx, nil)
 	target, _ := f.storeDoc(t, ctx, nil)
@@ -68,6 +71,7 @@ func TestTombstone_NonSupersedeEdgeDoesNotPurge(t *testing.T) {
 // direct reads.
 func TestTombstone_ResolvesAsEdgeButAbsentFromSearchAndReads(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	successor, _ := f.storeDoc(t, ctx, nil)
 	target, _ := f.storeDoc(t, ctx, nil)
@@ -98,6 +102,7 @@ func TestTombstone_ResolvesAsEdgeButAbsentFromSearchAndReads(t *testing.T) {
 // a new source archives nothing and purges nothing, without error.
 func TestTombstone_ReSupersedeIsNoOp(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	src1, _ := f.storeDoc(t, ctx, nil)
 	src2, _ := f.storeDoc(t, ctx, nil)

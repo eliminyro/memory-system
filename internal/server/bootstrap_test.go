@@ -402,3 +402,17 @@ func TestUIHasAdminFunc_NilMemoryTreatedAsBootstrapped(t *testing.T) {
 		t.Fatalf("uiHasAdminFunc(nil) = (%v, %v), want (true, nil)", has, err)
 	}
 }
+
+// A valid token without an admin email is a 400 with a clear message; nothing is
+// provisioned (the service has no database, so any provisioning attempt would panic).
+func TestBootstrapPostHandler_RequiresAdminEmail(t *testing.T) {
+	h := bootstrapPostHandler(newBootstrapUnitSvc("configured-secret"))
+
+	rec := postBootstrap(http.HandlerFunc(h), "application/json", `{"token":"configured-secret"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "admin email is required") {
+		t.Errorf("body = %s, want the admin-email message", rec.Body.String())
+	}
+}

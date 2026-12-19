@@ -63,7 +63,9 @@ type MergeResult struct {
 
 // MergeDocuments moves the sections in sections_to_keep (in the caller's desired
 // final order) into the winner, deletes the rest, and deletes the loser. A keep
-// ID not belonging to winner or loser rejects the whole operation.
+// ID not belonging to winner or loser rejects the whole operation. The caller
+// needs the tenant manager role and editor access on both documents; the merge is recorded in mutation
+// history (winner as an overwrite, loser as a document delete).
 func (s *MemoryService) MergeDocuments(
 	ctx context.Context,
 	winnerID, loserID uuid.UUID,
@@ -77,9 +79,13 @@ func (s *MemoryService) MergeDocuments(
 		return nil, fmt.Errorf("%w: sections_to_keep is required", apperr.ErrInvalidInput)
 	}
 
+	// Merging deletes a document, so it takes the same manager floor as delete.
 	tid, err := s.resolveTenant(ctx, overrideID)
 	if err != nil {
 		return nil, err
+	}
+	if !s.CanManageTenant(ctx, tid) {
+		return nil, fmt.Errorf("%w: manager access required on tenant %s", apperr.ErrInvalidInput, tid)
 	}
 
 	// Dedup while preserving order.
@@ -105,6 +111,9 @@ func (s *MemoryService) MergeDocuments(
 			if d.TenantID != tid {
 				return fmt.Errorf("%w: cannot merge across tenants", apperr.ErrInvalidInput)
 			}
+			if !s.isAdmin(ctx) && !s.authorize(ctx, authz.TypeDocument, id.String(), authz.RelEditor) {
+				return fmt.Errorf("%w: editor access required on document %s", apperr.ErrInvalidInput, id)
+			}
 		}
 
 		// Lock both docs so the merge serializes with put_section / update_section,
@@ -112,10 +121,13 @@ func (s *MemoryService) MergeDocuments(
 		if err := lockDocumentsAscending(ctx, txDocs, winnerID, loserID); err != nil {
 			return err
 		}
+		locked := make(map[uuid.UUID]*models.Document, 2)
 		for _, id := range []uuid.UUID{winnerID, loserID} {
-			if _, err := txDocs.GetByID(ctx, repository.ReadTenants(tid), id); err != nil {
+			d, err := txDocs.GetByID(ctx, repository.ReadTenants(tid), id)
+			if err != nil {
 				return fmt.Errorf("load document %s: %w", id, err)
 			}
+			locked[id] = d
 		}
 
 		// Map each section to its owning doc.
@@ -164,6 +176,27 @@ func (s *MemoryService) MergeDocuments(
 		// Delete the loser document; its sections were reassigned or deleted above.
 		if err := txDocs.Delete(ctx, tid, loserID); err != nil {
 			return fmt.Errorf("delete loser doc: %w", err)
+		}
+
+		if s.historyEnabledFor(ctx, tid) {
+			subj, email := s.actorFields(ctx)
+			for _, ev := range []struct {
+				doc *models.Document
+				op  string
+			}{
+				{locked[winnerID], models.MutationOpOverwrite},
+				{locked[loserID], models.MutationOpDeleteDocument},
+			} {
+				s.logMutationTx(ctx, tx, repository.MutationEvent{
+					TenantID:     tid,
+					DocumentID:   ev.doc.ID,
+					DocumentPath: ev.doc.Path(),
+					OpType:       ev.op,
+					ActorSubject: subj,
+					ActorEmail:   email,
+					Before:       docBeforeSnapshot(ev.doc),
+				})
+			}
 		}
 		return nil
 	})

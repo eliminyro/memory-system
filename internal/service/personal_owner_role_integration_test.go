@@ -146,10 +146,20 @@ func TestOwnerSelfServiceAPIKey(t *testing.T) {
 	require.ErrorIs(t, err, apperr.ErrInvalidInput, "owner cannot create a key on a shared tenant")
 
 	// System admin behavior unchanged: create + pin a foreign subject on a personal tenant.
-	pinned := authz.ServicePrincipalID(uuid.NewString())
+	pinned := ownerTU.ID.String()
 	_, pkey, err := svc.CreateAPIKey(adminCtx, personal.ID, "admin-pin", &pinned, nil)
-	require.NoError(t, err, "system admin retains full pinning")
+	require.NoError(t, err, "system admin may pin to a tenant member")
 	require.NotNil(t, pkey)
+
+	// ...but not to a subject that is not a member of the tenant.
+	stranger := "user-" + uuid.NewString()
+	_, _, err = svc.CreateAPIKey(adminCtx, personal.ID, "stranger-pin", &stranger, nil)
+	require.ErrorIs(t, err, apperr.ErrInvalidInput)
+
+	// No one, admins included, may pin a key to a svc:* principal.
+	svcSubject := authz.ServicePrincipalID(uuid.NewString())
+	_, _, err = svc.CreateAPIKey(adminCtx, personal.ID, "svc-pin", &svcSubject, nil)
+	require.ErrorIs(t, err, apperr.ErrInvalidInput)
 }
 
 // TestOwnerManagesDocGuestButNotTenantGrant proves an owner may grant/revoke
@@ -238,35 +248,47 @@ func TestPersonalAdminBackfillsToOwner(t *testing.T) {
 	assertConverted()
 }
 
-// TestResidualSvcSystemAdminCleanup proves the migration revokes a residual
-// system#admin on a personal tenant's service principal (left by a pre-owner-role
-// seedAdminServicePrincipals) UNLESS an API key still resolves to that svc
-// principal (the founding/bootstrap admin key), which is preserved.
+// TestResidualSvcSystemAdminCleanup proves the boot revokes a residual system#admin
+// on a tenant's service principal (left by the former boot-time seeder), binds the
+// tenant's subject-less key to its owner, and that the owner can then delete in
+// the tenant. The owner is not made a system admin.
 func TestResidualSvcSystemAdminCleanup(t *testing.T) {
 	db := openServicePG(t)
 	store := authz.NewPostgresStore(db)
+	svc := newAdminTestSvc(db, store)
 	ctx := context.Background()
+	adminCtx := auth.WithLocalAdmin(ctx)
 
-	// Founding-like: residual svc admin + a nil-subject key that resolves to svc (preserve).
-	founding := models.Tenant{ID: uuid.New(), Name: "founding-" + uuid.NewString(), Type: models.TenantTypePersonal}
-	require.NoError(t, db.Create(&founding).Error)
-	require.NoError(t, store.Write(ctx, authzseed.SystemAdmin(authz.ServicePrincipalID(founding.ID.String()))))
-	require.NoError(t, db.Create(&models.APIKey{ID: uuid.New(), TenantID: founding.ID, KeyHash: "kh-" + uuid.NewString(), Label: "bootstrap", Prefix: "boot"}).Error) // SubjectID nil ⇒ svc
+	tenant, err := svc.CreateTenant(adminCtx, "residual-"+uuid.NewString(), "res-"+uuid.NewString()+"@example.com", models.TenantTypePersonal)
+	require.NoError(t, err)
+	var owner models.TenantUser
+	require.NoError(t, db.Where("tenant_id = ?", tenant.ID).First(&owner).Error)
+	svcSubject := authz.ServicePrincipalID(tenant.ID.String())
+	require.NoError(t, store.Write(ctx, authzseed.SystemAdmin(svcSubject)))
+	// A real admin user exists, so revoking the svc grant cannot lock anyone out.
+	other, err := svc.CreateTenant(adminCtx, "other-"+uuid.NewString(), "adm-"+uuid.NewString()+"@example.com", models.TenantTypePersonal)
+	require.NoError(t, err)
+	var realAdmin models.TenantUser
+	require.NoError(t, db.Where("tenant_id = ?", other.ID).First(&realAdmin).Error)
+	require.NoError(t, store.Write(ctx, authzseed.SystemAdmin(realAdmin.ID.String())))
+	key := models.APIKey{ID: uuid.New(), TenantID: tenant.ID, KeyHash: "kh-" + uuid.NewString(), Label: "old", Prefix: "old"}
+	require.NoError(t, db.Create(&key).Error)
 
-	// Ordinary auto-provisioned: residual svc admin, NO svc-resolving key (delete).
-	ordinary := models.Tenant{ID: uuid.New(), Name: "ordinary-" + uuid.NewString(), Type: models.TenantTypePersonal}
-	require.NoError(t, db.Create(&ordinary).Error)
-	require.NoError(t, store.Write(ctx, authzseed.SystemAdmin(authz.ServicePrincipalID(ordinary.ID.String()))))
-
-	assertCleaned := func() {
-		t.Helper()
-		requireTuple(t, store, authzseed.SystemAdmin(authz.ServicePrincipalID(founding.ID.String())))   // key backs it → preserved
-		requireNoTuple(t, store, authzseed.SystemAdmin(authz.ServicePrincipalID(ordinary.ID.String()))) // dangling → deleted
+	// A boot revokes the grant and binds the key; further boots are no-ops.
+	for i := 0; i < 3; i++ {
+		require.NoError(t, database.Migrate(db, "fake", "fake", fakeDim, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
+		require.NoError(t, authzseed.BootstrapAdmins(ctx, store, db, nil, nil, authzseed.WithOAuthConfigured(true)))
 	}
+	requireNoTuple(t, store, authzseed.SystemAdmin(svcSubject))
+	requireNoTuple(t, store, authzseed.SystemAdmin(owner.ID.String()))
+	var got models.APIKey
+	require.NoError(t, db.First(&got, "id = ?", key.ID).Error)
+	require.NotNil(t, got.SubjectID)
+	require.Equal(t, owner.ID.String(), *got.SubjectID)
 
-	require.NoError(t, database.Migrate(db, "fake", "fake", fakeDim, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
-	assertCleaned()
-	// Idempotent.
-	require.NoError(t, database.Migrate(db, "fake", "fake", fakeDim, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
-	assertCleaned()
+	// Bound to the owner, the key can delete in its tenant (owner is a manager).
+	docCtx := ctxFor(tenant.ID, owner.ID.String())
+	res, err := svc.StoreDocument(docCtx, "learnings", nil, "r-"+uuid.NewString(), "# T\n\nbody", true, "seed", nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, svc.DeleteDocumentByID(docCtx, res.Document.ID, nil))
 }

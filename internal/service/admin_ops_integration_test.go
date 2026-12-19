@@ -103,7 +103,7 @@ func TestKeyRotation(t *testing.T) {
 
 	// API keys are personal-tenant only (tenant-type rules), so the rotation
 	// fixture tenant must be personal.
-	tenant, err := svc.CreateTenant(ctx, "rotate-"+uuid.NewString(), "", models.TenantTypePersonal)
+	tenant, err := svc.CreateTenant(ctx, "rotate-"+uuid.NewString(), "o-"+uuid.NewString()+"@example.com", models.TenantTypePersonal)
 	require.NoError(t, err)
 
 	// Immediate rotation.

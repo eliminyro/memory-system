@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eliminyro/memory-system/internal/authzseed"
 	apperr "github.com/eliminyro/memory-system/internal/errors"
 	"github.com/eliminyro/memory-system/internal/models"
 )
@@ -46,6 +47,7 @@ func countDeletionEvents(t *testing.T, f *authzFixture) int64 {
 // document; the document and its other section remain intact, no deletion_event.
 func TestDeleteSectionMidDocument(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	docID, secIDs := storeMultiSection(t, f, ctx)
 	events := countDeletionEvents(t, f)
@@ -62,6 +64,7 @@ func TestDeleteSectionMidDocument(t *testing.T) {
 // deletes the now-empty parent document, and still writes no deletion_event.
 func TestDeleteSectionLastRemovesDocument(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	events := countDeletionEvents(t, f)
 

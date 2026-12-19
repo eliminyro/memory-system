@@ -3,12 +3,14 @@
 package service_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eliminyro/memory-system/internal/authzseed"
 	"github.com/eliminyro/memory-system/internal/models"
 )
 
@@ -73,6 +75,7 @@ func TestUpdateSection_HeadingOnlyEditAdvancesDocumentUpdatedAt(t *testing.T) {
 // different, so its timestamp has to move too.
 func TestDeleteSection_AdvancesDocumentUpdatedAt(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	slug := "d" + uuid.NewString()
 	res, err := f.svc.StoreDocument(ctx, "learnings", nil, slug,
@@ -96,6 +99,7 @@ func TestDeleteSection_AdvancesDocumentUpdatedAt(t *testing.T) {
 // the stamp must be skipped rather than failing against a vanished row.
 func TestDeleteSection_LastSectionRemovesDocumentWithoutError(t *testing.T) {
 	f := newAuthzFixture(t)
+	require.NoError(t, f.store.Write(context.Background(), authzseed.TenantManager(f.tenantA, f.subjA)))
 	ctx := ctxFor(f.tenantA, f.subjA)
 	doc, sec := f.storeDoc(t, ctx, nil)
 

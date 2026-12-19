@@ -191,7 +191,20 @@ func (r *MemoryUserResolver) resolveEmailAnchored(ctx context.Context, logger *s
 		return "", false, true, nil
 	}
 	if hasIdentity {
-		r.stampSubject(ctx, logger, row.ID, c.Issuer, c.Subject)
+		claimed, err := r.stampSubject(ctx, logger, row.ID, c.Issuer, c.Subject)
+		if err != nil {
+			return "", false, false, err
+		}
+		if !claimed {
+			// A concurrent login anchored the row first: only the same identity may use it.
+			winner, ok, err := lookupBySubject(ctx, r.DB, c.Issuer, c.Subject)
+			if err != nil {
+				return "", false, false, err
+			}
+			if !ok || winner.ID != row.ID {
+				return "", false, true, nil
+			}
+		}
 	}
 	return row.ID, true, false, nil
 }
@@ -231,15 +244,19 @@ func lookupByEmail(ctx context.Context, db *gorm.DB, email string) (*identityRow
 }
 
 // stampSubject anchors a subjectless mapping to (issuer, subject) on first login
-// (adoption). A unique-conflict race is logged, never fatal — the email match
-// already resolved the login.
-func (r *MemoryUserResolver) stampSubject(ctx context.Context, logger *slog.Logger, id, issuer, subject string) {
-	if err := r.DB.WithContext(ctx).
+// (adoption). claimed=false means no row was updated because another login
+// anchored it first; a unique-conflict error is treated the same way, so the
+// caller re-reads and compares instead of trusting the email match.
+func (r *MemoryUserResolver) stampSubject(ctx context.Context, logger *slog.Logger, id, issuer, subject string) (claimed bool, err error) {
+	res := r.DB.WithContext(ctx).
 		Table("tenant_users").
 		Where("id = ? AND subject IS NULL", id).
-		Updates(map[string]any{"issuer": issuer, "subject": subject}).Error; err != nil {
-		logger.Warn("authletas: subject adoption skipped", "id", id, "err", err)
+		Updates(map[string]any{"issuer": issuer, "subject": subject})
+	if res.Error != nil {
+		logger.Warn("authletas: subject adoption skipped", "id", id, "err", res.Error)
+		return false, nil
 	}
+	return res.RowsAffected > 0, nil
 }
 
 // refreshEmail updates a resolved mapping's email from the claim when it changed,
