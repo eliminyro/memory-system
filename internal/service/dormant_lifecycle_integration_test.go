@@ -200,16 +200,13 @@ func mustSearch(t *testing.T, svc *service.MemoryService, ctx context.Context, t
 	return results
 }
 
-// findDocInSearch polls Search until a result for docID appears, returning it.
+// findDocInSearch runs one Search on a unique token and returns the result for docID.
 func findDocInSearch(t *testing.T, svc *service.MemoryService, ctx context.Context, token string, docID uuid.UUID) repository.SearchResult {
 	t.Helper()
-	for attempt := 0; attempt < 5; attempt++ {
-		for _, r := range mustSearch(t, svc, ctx, token) {
-			if r.DocumentID == docID {
-				return r
-			}
+	for _, r := range mustSearch(t, svc, ctx, token) {
+		if r.DocumentID == docID {
+			return r
 		}
-		time.Sleep(150 * time.Millisecond)
 	}
 	t.Fatalf("document %s not found in search results", docID)
 	return repository.SearchResult{}

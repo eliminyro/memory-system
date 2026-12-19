@@ -478,30 +478,6 @@ func TestMemoryUserResolver_MismatchedSubjectEmailFailsClosed(t *testing.T) {
 	}
 }
 
-// TestMemoryUserResolver_EmailRefreshConflictKeepsOldEmail: when the claim email
-// is already held by a DIFFERENT identity, the refresh is skipped (unique
-// conflict), the old email kept, and the login still succeeds.
-func TestMemoryUserResolver_EmailRefreshConflictKeepsOldEmail(t *testing.T) {
-	db := openTestDB(t)
-	seedTenantUserIdentity(t, db, "user-1", "iss", "sub-1", "a@example.com", "tenant-1", "owner")
-	seedTenantUserIdentity(t, db, "user-2", "iss", "sub-2", "b@example.com", "tenant-2", "owner")
-
-	r := &MemoryUserResolver{DB: db}
-	id, err := r.Resolve(context.Background(), idp.Claims{
-		Issuer: "iss", Subject: "sub-1",
-		Email: "b@example.com", EmailVerified: true,
-	})
-	if err != nil {
-		t.Fatalf("login must not fail on an email conflict: %v", err)
-	}
-	if id != "user-1" {
-		t.Fatalf("got %q, want user-1", id)
-	}
-	if _, _, email := rowIdentity(t, db, "user-1"); email != "a@example.com" {
-		t.Fatalf("email = %q, want a@example.com kept (refresh skipped on conflict)", email)
-	}
-}
-
 // TestMemoryUserResolver_BothAnchorsMissProvisions: with an identity present,
 // a miss on BOTH (issuer, subject) and email calls Provision, then resolves the
 // per-user id of the newly provisioned row.

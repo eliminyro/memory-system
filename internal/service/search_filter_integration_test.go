@@ -5,7 +5,6 @@ package service_test
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -16,20 +15,17 @@ import (
 	"github.com/eliminyro/memory-system/internal/staleness"
 )
 
-// searchUntil runs a search and returns the results once want is present,
-// retrying to absorb the rare under-return of unique-token hits (the fake
-// embedder ties every vector, see snippet_integration_test's findSection).
+// searchUntil runs one search and requires want among the results. The query is a
+// unique token, so the lexical list always holds it; the wide limit keeps fusion
+// ordering out of the assertion.
 func searchUntil(t *testing.T, svc *service.MemoryService, ctx context.Context, query string, docType *string, want uuid.UUID) []repository.SearchResult {
 	t.Helper()
-	for attempt := 0; attempt < 5; attempt++ {
-		results, err := svc.Search(ctx, query, nil, nil, docType, 20, false, "", nil, false)
-		require.NoError(t, err)
-		for _, r := range results {
-			if r.SectionID == want {
-				return results
-			}
+	results, err := svc.Search(ctx, query, nil, nil, docType, 100, false, "", nil, false)
+	require.NoError(t, err)
+	for _, r := range results {
+		if r.SectionID == want {
+			return results
 		}
-		time.Sleep(150 * time.Millisecond)
 	}
 	t.Fatalf("section %s not found in search results", want)
 	return nil
@@ -104,25 +100,14 @@ func TestSearch_CandidatePoolBoundsCandidates(t *testing.T) {
 	}
 
 	// Default pool (20): every token doc is a both-list match, so all surface.
-	var defaultResults []repository.SearchResult
-	for attempt := 0; attempt < 5; attempt++ {
-		r, err := f.svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false)
-		require.NoError(t, err)
-		found := map[uuid.UUID]bool{}
-		for _, x := range r {
-			found[x.SectionID] = true
-		}
-		complete := true
-		for _, s := range secs {
-			if !found[s] {
-				complete = false
-			}
-		}
-		if complete {
-			defaultResults = r
-			break
-		}
-		time.Sleep(150 * time.Millisecond)
+	defaultResults, err := f.svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false)
+	require.NoError(t, err)
+	found := map[uuid.UUID]bool{}
+	for _, x := range defaultResults {
+		found[x.SectionID] = true
+	}
+	for _, sec := range secs {
+		require.True(t, found[sec], "default pool surfaces every token match")
 	}
 	require.GreaterOrEqual(t, len(defaultResults), n, "default pool surfaces all token matches")
 

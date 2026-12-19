@@ -31,7 +31,15 @@ func openImportJobPG(t *testing.T) *gorm.DB {
 	db, err := database.Connect(dsn)
 	require.NoError(t, err)
 	require.NoError(t, database.Migrate(db, "fake", "fake", 768, database.TenantColumnDefaults{}, database.BaselineGlobalConfigDefaults()))
+	// ClaimNext and the sweep are global: retire queued/running rows left by other
+	// tests or aborted runs before and after, so assertions see only this test's jobs.
+	retire := func() {
+		_ = db.Exec("UPDATE import_jobs SET status = ?, error = 'test isolation' WHERE status IN (?, ?)",
+			models.ImportJobStatusFailed, models.ImportJobStatusQueued, models.ImportJobStatusRunning).Error
+	}
+	retire()
 	t.Cleanup(func() {
+		retire()
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

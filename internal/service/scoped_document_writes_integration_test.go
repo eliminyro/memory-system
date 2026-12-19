@@ -4,7 +4,6 @@ package service_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -66,8 +65,8 @@ func TestPutSection_StillAdvancesUpdatedAt(t *testing.T) {
 	doc, _ := f.storeDoc(t, ctx, nil)
 	cat, slug := f.catSlug(t, doc)
 
+	backdateDocUpdatedAt(t, f, doc)
 	before := loadDoc(t, f, doc)
-	time.Sleep(10 * time.Millisecond)
 
 	_, err := f.svc.PutSection(ctx, cat, nil, slug, "Second", "second body", nil)
 	require.NoError(t, err)
@@ -81,8 +80,8 @@ func TestUpdateDocumentTitle_AdvancesUpdatedAt(t *testing.T) {
 	ctx := ctxFor(f.tenantA, f.subjA)
 	doc, _ := f.storeDoc(t, ctx, nil)
 
+	backdateDocUpdatedAt(t, f, doc)
 	before := loadDoc(t, f, doc).UpdatedAt
-	time.Sleep(10 * time.Millisecond)
 
 	_, err := f.svc.UpdateDocumentTitle(ctx, doc, "Renamed Again", nil)
 	require.NoError(t, err)

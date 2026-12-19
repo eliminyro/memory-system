@@ -6,7 +6,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -25,19 +24,15 @@ func hasSentinel(s string) bool {
 	return strings.Contains(s, repository.SnippetStartSel) || strings.Contains(s, repository.SnippetStopSel)
 }
 
-// findSection runs the search and returns the result for secID, retrying to
-// absorb the rare under-return of unique-token hits (see PerTenantStaleness).
+// findSection runs one search on a unique token and returns the result for secID.
 func findSection(t *testing.T, f *authzFixture, ctx context.Context, query string, secID uuid.UUID, snippet bool) repository.SearchResult {
 	t.Helper()
-	for attempt := 0; attempt < 5; attempt++ {
-		results, err := f.svc.Search(ctx, query, nil, nil, nil, 20, false, "", nil, snippet)
-		require.NoError(t, err)
-		for _, r := range results {
-			if r.SectionID == secID {
-				return r
-			}
+	results, err := f.svc.Search(ctx, query, nil, nil, nil, 100, false, "", nil, snippet)
+	require.NoError(t, err)
+	for _, r := range results {
+		if r.SectionID == secID {
+			return r
 		}
-		time.Sleep(150 * time.Millisecond)
 	}
 	t.Fatalf("section %s not found in search results", secID)
 	return repository.SearchResult{}

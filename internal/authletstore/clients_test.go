@@ -15,7 +15,8 @@ func TestClientStore_CRUDAndExpiry(t *testing.T) {
 	ctx := context.Background()
 
 	secret := []byte("bcrypt$hash$here")
-	created := time.Now().UTC().Truncate(time.Second)
+	// Created a minute ago so Touch's now is strictly later, with no sleep.
+	created := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 	if err := s.Clients().Create(ctx, storage.Client{
 		ClientID:                "c1",
 		SecretHash:              secret,
@@ -58,7 +59,6 @@ func TestClientStore_CRUDAndExpiry(t *testing.T) {
 
 	// Touch updates LastUsedAt.
 	prev := got.LastUsedAt
-	time.Sleep(20 * time.Millisecond)
 	if err := s.Clients().Touch(ctx, "c1"); err != nil {
 		t.Fatal(err)
 	}
