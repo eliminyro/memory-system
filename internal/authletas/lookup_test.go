@@ -3,6 +3,7 @@ package authletas
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 
@@ -100,5 +101,24 @@ func TestLookupUserClaims_DBErrorReturnsNotFoundAndLogs(t *testing.T) {
 	}
 	if !bytes.Contains(buf.Bytes(), []byte("tenant_user email lookup failed")) {
 		t.Fatalf("expected warn log on DB error, got: %q", buf.String())
+	}
+}
+
+// Catches: an empty email blocking the token (tenant is the required claim) and
+// a missing tenant producing a token instead of a refusal.
+func TestAccessTokenClaims(t *testing.T) {
+	db := openLookupTestDB(t)
+	seedLookupRow(t, db, "no-email", "", "tenant-1")
+	seedLookupRow(t, db, "no-tenant", "x@example.com", "")
+	ctx := context.Background()
+
+	got, err := accessTokenClaims(ctx, db, slog.Default(), "no-email")
+	if err != nil || len(got) != 1 || got["tenant_id"] != "tenant-1" {
+		t.Fatalf("empty email: claims=%v err=%v, want only tenant_id=tenant-1", got, err)
+	}
+	for _, id := range []string{"no-tenant", "no-such-id"} {
+		if got, err := accessTokenClaims(ctx, db, slog.Default(), id); !errors.Is(err, errNoTenantClaim) || got != nil {
+			t.Fatalf("%s: claims=%v err=%v, want errNoTenantClaim", id, got, err)
+		}
 	}
 }
