@@ -46,6 +46,15 @@ upstream IdP). Data is tenant-scoped with an optional shared "common" pool; a ca
   full content — cheap triage on search, then `get_document` for full text. A
   `snippet_centered` flag distinguishes a real lexical match from a leading-text fallback
   (purely-semantic hit). Verbatim (no LLM); withheld results are never snippet-expanded.
+- **Follow links** — opt-in `follow_links: true` on `search_memory` (or `follow_links=true`
+  on `GET /api/search`) appends documents one edge away from the top direct hits
+  (up to 5 hits; `relates_to`, `derived_from`, `includes` and `depends_on`, either
+  direction) after all direct results. Each carries its best-matching section and a
+  `via_link` of `document_path` and `edge_type`. `supersedes` edges, archived documents
+  and anything the caller cannot read are skipped; at most `limit` linked documents are
+  added. Linked results are ordered after all direct hits, have `score` 0 and
+  `relevance: "linked"` (scores are not comparable), and have no relevance floor.
+  Off by default, so existing output is unchanged.
 - **Pluggable embedding providers** — `ollama`, `gcp` (Vertex AI), `openai` (any
   OpenAI-compatible `/embeddings` endpoint: OpenAI, Azure, vLLM, LM Studio, LocalAI,
   HuggingFace TEI), `aws` (Bedrock Titan / Cohere), and a deterministic `fake` provider

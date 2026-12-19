@@ -22,7 +22,7 @@ const maxContentSize = 10 << 20 // 10 MB
 func (s *Server) registerTools(srv *mcpsdk.Server) {
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "search_memory",
-		Description: "Search memories using semantic similarity and keyword matching. Returns the most relevant sections across all documents. Pass snippet=true for a short match-centered window of each result instead of full content (cheap triage); use get_document to fetch full text. Prompt documents (category prompts) are excluded from unfiltered results — pass category=\"prompts\" or doc_type=\"prompt\" to include them, or read an agent's root prompt with get_document expand=true to assemble its instructions.",
+		Description: "Search memories using semantic similarity and keyword matching. Returns the most relevant sections across all documents. Pass snippet=true for a short match-centered window of each result instead of full content (cheap triage); use get_document to fetch full text. Pass follow_links=true to append documents one link away from the top hits (via_link shows the source hit and edge type; linked results come after direct hits, score 0). Prompt documents (category prompts) are excluded from unfiltered results — pass category=\"prompts\" or doc_type=\"prompt\" to include them, or read an agent's root prompt with get_document expand=true to assemble its instructions.",
 	}, s.SearchMemory)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
@@ -148,6 +148,7 @@ type SearchMemoryInput struct {
 	Reason      string  `json:"reason,omitempty" jsonschema:"Required when force_read=true. Brief explanation of why the override is justified."`
 	TenantID    *string `json:"tenant_id,omitempty" jsonschema:"(Admin only) Target a specific tenant. Omit to use your own."`
 	Snippet     bool    `json:"snippet,omitempty" jsonschema:"Return a short match-centered snippet of each result's content instead of the full section; use get_document for full text. Default false."`
+	FollowLinks bool    `json:"follow_links,omitempty" jsonschema:"Also return documents linked (relates_to, derived_from, includes, depends_on; either direction) to the top direct hits, after all direct results, each with via_link naming the hit and edge type. Linked results have score 0 and relevance linked: they are ordered after direct hits, have no relevance floor, and their score is not comparable. Default false."`
 }
 
 type GetDocumentInput struct {
@@ -332,7 +333,7 @@ func (s *Server) SearchMemory(ctx context.Context, _ *mcpsdk.CallToolRequest, in
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
-	results, err := s.memory.Search(ctx, input.Query, input.Category, input.Subcategory, input.DocType, input.Limit, input.ForceRead, input.Reason, tenantOverride, input.Snippet)
+	results, err := s.memory.Search(ctx, input.Query, input.Category, input.Subcategory, input.DocType, input.Limit, input.ForceRead, input.Reason, tenantOverride, input.Snippet, input.FollowLinks)
 	if err != nil {
 		return toolErr("search", err)
 	}

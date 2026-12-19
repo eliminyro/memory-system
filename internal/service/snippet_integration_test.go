@@ -27,7 +27,7 @@ func hasSentinel(s string) bool {
 // findSection runs one search on a unique token and returns the result for secID.
 func findSection(t *testing.T, f *authzFixture, ctx context.Context, query string, secID uuid.UUID, snippet bool) repository.SearchResult {
 	t.Helper()
-	results, err := f.svc.Search(ctx, query, nil, nil, nil, 100, false, "", nil, snippet)
+	results, err := f.svc.Search(ctx, query, nil, nil, nil, 100, false, "", nil, snippet, false)
 	require.NoError(t, err)
 	for _, r := range results {
 		if r.SectionID == secID {

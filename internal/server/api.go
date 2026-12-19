@@ -330,7 +330,14 @@ func (h *apiHandler) getSearch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid tenant_id")
 		return
 	}
-	results, err := h.memory.Search(r.Context(), query, category, subcategory, docType, limit, false, "", tenantID, false)
+	var followLinks bool
+	if v := q.Get("follow_links"); v != "" {
+		if followLinks, err = strconv.ParseBool(v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid follow_links")
+			return
+		}
+	}
+	results, err := h.memory.Search(r.Context(), query, category, subcategory, docType, limit, false, "", tenantID, false, followLinks)
 	if err != nil {
 		writeErr(w, err)
 		return

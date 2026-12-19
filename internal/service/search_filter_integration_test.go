@@ -20,7 +20,7 @@ import (
 // ordering out of the assertion.
 func searchUntil(t *testing.T, svc *service.MemoryService, ctx context.Context, query string, docType *string, want uuid.UUID) []repository.SearchResult {
 	t.Helper()
-	results, err := svc.Search(ctx, query, nil, nil, docType, 100, false, "", nil, false)
+	results, err := svc.Search(ctx, query, nil, nil, docType, 100, false, "", nil, false, false)
 	require.NoError(t, err)
 	for _, r := range results {
 		if r.SectionID == want {
@@ -77,7 +77,7 @@ func TestSearch_DocTypeFilter(t *testing.T) {
 
 	// Unknown type matches nothing, without erroring.
 	unknown := "nonexistent_type"
-	none, err := f.svc.Search(ctx, token, nil, nil, &unknown, 20, false, "", nil, false)
+	none, err := f.svc.Search(ctx, token, nil, nil, &unknown, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	require.Empty(t, none, "unknown doc_type returns no results")
 }
@@ -100,7 +100,7 @@ func TestSearch_CandidatePoolBoundsCandidates(t *testing.T) {
 	}
 
 	// Default pool (20): every token doc is a both-list match, so all surface.
-	defaultResults, err := f.svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false)
+	defaultResults, err := f.svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	found := map[uuid.UUID]bool{}
 	for _, x := range defaultResults {
@@ -127,7 +127,7 @@ func TestSearch_CandidatePoolBoundsCandidates(t *testing.T) {
 		f.store,
 		service.WithCandidatePool(1),
 	)
-	poolResults, err := poolSvc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false)
+	poolResults, err := poolSvc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(poolResults), 2, "pool=1 caps each candidate list to one row")
 	require.Less(t, len(poolResults), len(defaultResults), "a smaller pool yields fewer candidates")

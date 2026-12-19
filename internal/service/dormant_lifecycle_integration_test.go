@@ -195,7 +195,7 @@ func TestDormant_FlaggedCarriesArchivesInDays(t *testing.T) {
 
 func mustSearch(t *testing.T, svc *service.MemoryService, ctx context.Context, token string) []repository.SearchResult {
 	t.Helper()
-	results, err := svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false)
+	results, err := svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	return results
 }

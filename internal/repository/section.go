@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -66,6 +67,20 @@ type SearchResult struct {
 	// window landed on a real lexical match, false for the leading-text fallback
 	// (purely-semantic hit). Nil (omitted) when snippet mode is off.
 	SnippetCentered *bool `json:"snippet_centered,omitempty"`
+
+	// ViaLink is set only on follow_links results: the direct hit whose edge led here.
+	ViaLink *ViaLink `json:"via_link,omitempty"`
+}
+
+// LinkedTier is the Tier of a follow_links result; its Score is always 0 (not
+// comparable to direct scores), so score-sorting clients keep linked hits last.
+const LinkedTier = "linked"
+
+// ViaLink names the direct-hit document (as category/[subcategory/]slug) and the
+// edge type through which a follow_links result was reached.
+type ViaLink struct {
+	DocumentPath string `json:"document_path"`
+	EdgeType     string `json:"edge_type"`
 }
 
 // SearchParams groups the inputs for hybrid search.
@@ -108,6 +123,20 @@ func archivedFilter(tier string) string {
 		return "d.archived_at IS NOT NULL"
 	}
 	return "d.archived_at IS NULL"
+}
+
+// readPredicate is the single document-visibility WHERE fragment (alias d) shared by
+// HybridSearch and LinkedSections: tenant scope or guest grant, archive tier, the
+// category/subcategory/doc_type filters, and the default_search exclusions (bypassed
+// when a category or doc_type filter is named). Args follow the placeholders in order.
+func readPredicate(tenants, guestDocs []uuid.UUID, category, subcategory, docType *string, hiddenDocTypes []string, tier string) (string, []any) {
+	sql := fmt.Sprintf(`(d.tenant_id IN ? OR d.id IN ?)
+			  AND %s
+			  AND (?::text IS NULL OR d.category = ?)
+			  AND (?::text IS NULL OR d.subcategory = ?)
+			  AND (?::text IS NULL OR d.doc_type = ?)
+			  AND (?::text IS NOT NULL OR ?::text IS NOT NULL OR d.doc_type <> ALL(?))`, archivedFilter(tier))
+	return sql, []any{tenants, guestDocs, category, category, subcategory, subcategory, docType, docType, category, docType, nonNilArray(hiddenDocTypes)}
 }
 
 // Hybrid retrieval fusion constants (Reciprocal Rank Fusion).
@@ -398,14 +427,13 @@ func applyMMR(scored []SearchResult, embs []pgvector.Vector, lambda float64, lim
 func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([]SearchResult, error) {
 	p.Limit = paging.Clamp(p.Limit, paging.DefaultSearch)
 
-	tenants := p.TenantIDs
 	vec := p.Embedding.String()
 	pool := p.CandidatePool
 	if pool <= 0 {
 		pool = defaultCandidatePool
 	}
 
-	af := archivedFilter(p.Tier)
+	scope, scopeArgs := readPredicate(p.TenantIDs, p.GuestDocIDs, p.Category, p.Subcategory, p.DocType, p.HiddenDocTypes, p.Tier)
 	sql := fmt.Sprintf(`
 		WITH semantic AS (
 			SELECT s.id, s.document_id, s.heading, s.content, s.verified_at,
@@ -414,12 +442,7 @@ func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([
 				   1 - (s.embedding <=> ?::vector) AS vec_sim
 			FROM sections s
 			JOIN documents d ON d.id = s.document_id
-			WHERE (d.tenant_id IN ? OR d.id IN ?)
-			  AND %s
-			  AND (?::text IS NULL OR d.category = ?)
-			  AND (?::text IS NULL OR d.subcategory = ?)
-			  AND (?::text IS NULL OR d.doc_type = ?)
-			  AND (?::text IS NOT NULL OR ?::text IS NOT NULL OR d.doc_type <> ALL(?))
+			WHERE %s
 			  AND s.embedding IS NOT NULL
 			ORDER BY s.embedding <=> ?::vector, s.id
 			LIMIT ?
@@ -431,12 +454,7 @@ func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([
 				   ts_rank(s.tsv, plainto_tsquery('english', ?)) AS lex_rank
 			FROM sections s
 			JOIN documents d ON d.id = s.document_id
-			WHERE (d.tenant_id IN ? OR d.id IN ?)
-			  AND %s
-			  AND (?::text IS NULL OR d.category = ?)
-			  AND (?::text IS NULL OR d.subcategory = ?)
-			  AND (?::text IS NULL OR d.doc_type = ?)
-			  AND (?::text IS NOT NULL OR ?::text IS NOT NULL OR d.doc_type <> ALL(?))
+			WHERE %s
 			  AND s.tsv @@ plainto_tsquery('english', ?)
 			ORDER BY lex_rank DESC, s.id
 			LIMIT ?
@@ -462,13 +480,10 @@ func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([
 		FROM semantic sem
 		FULL OUTER JOIN keyword kw ON kw.id = sem.id
 		JOIN documents d ON d.id = COALESCE(sem.document_id, kw.document_id)
-	`, af, af)
+	`, scope, scope)
 
-	hidden := nonNilArray(p.HiddenDocTypes)
-	args := []any{
-		vec, tenants, p.GuestDocIDs, p.Category, p.Category, p.Subcategory, p.Subcategory, p.DocType, p.DocType, p.Category, p.DocType, hidden, vec, pool, // semantic
-		p.Query, tenants, p.GuestDocIDs, p.Category, p.Category, p.Subcategory, p.Subcategory, p.DocType, p.DocType, p.Category, p.DocType, hidden, p.Query, pool, // keyword
-	}
+	args := slices.Concat([]any{vec}, scopeArgs, []any{vec, pool}, // semantic
+		[]any{p.Query}, scopeArgs, []any{p.Query, pool}) // keyword
 
 	var rows []hybridRow
 	if err := r.db.WithContext(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
@@ -479,6 +494,121 @@ func (r *SectionRepository) HybridSearch(ctx context.Context, p SearchParams) ([
 	}
 	scored, embs := fuseHybridScored(rows, pool)
 	return applyMMR(scored, embs, *p.MMRLambda, p.Limit, pool), nil
+}
+
+// LinkParams groups the inputs for LinkedSections.
+type LinkParams struct {
+	TenantIDs   []uuid.UUID
+	GuestDocIDs []uuid.UUID
+	// SeedDocIDs are the direct-hit documents, best first; ExcludeDocIDs are never returned.
+	SeedDocIDs     []uuid.UUID
+	ExcludeDocIDs  []uuid.UUID
+	EdgeTypes      []string
+	Embedding      pgvector.Vector
+	Category       *string
+	Subcategory    *string
+	DocType        *string
+	HiddenDocTypes []string
+	Limit          int
+}
+
+// linkRow lists its columns explicitly: gorm skips the fields of an embedded
+// unexported struct, which left every hybridRow column zero.
+type linkRow struct {
+	SectionID      uuid.UUID  `gorm:"column:section_id"`
+	DocumentID     uuid.UUID  `gorm:"column:document_id"`
+	Heading        *string    `gorm:"column:heading"`
+	Content        string     `gorm:"column:content"`
+	Category       string     `gorm:"column:category"`
+	Subcategory    *string    `gorm:"column:subcategory"`
+	Slug           string     `gorm:"column:slug"`
+	DocTitle       string     `gorm:"column:doc_title"`
+	DocType        string     `gorm:"column:doc_type"`
+	TenantID       uuid.UUID  `gorm:"column:tenant_id"`
+	VerifiedAt     *time.Time `gorm:"column:verified_at"`
+	FlaggedAt      *time.Time `gorm:"column:flagged_at"`
+	FlagReason     *string    `gorm:"column:flag_reason"`
+	SectionCreated time.Time  `gorm:"column:section_created"`
+	SeedPath       string     `gorm:"column:seed_path"`
+	EdgeType       string     `gorm:"column:edge_type"`
+}
+
+func uuidStrings(ids []uuid.UUID) pq.StringArray {
+	out := make(pq.StringArray, len(ids))
+	for i, id := range ids {
+		out[i] = id.String()
+	}
+	return out
+}
+
+// LinkedSections returns, for documents one edge away (either direction) from the
+// seeds, the section closest to the query embedding (first section when none has a
+// vector). One query; scope, archive and doc_type filters match HybridSearch. Results
+// are ordered by seed rank, then edge type; a doc reached by several seeds appears once.
+func (r *SectionRepository) LinkedSections(ctx context.Context, p LinkParams) ([]SearchResult, error) {
+	if len(p.SeedDocIDs) == 0 || len(p.EdgeTypes) == 0 || p.Limit <= 0 {
+		return nil, nil
+	}
+	scope, scopeArgs := readPredicate(p.TenantIDs, p.GuestDocIDs, p.Category, p.Subcategory, p.DocType, p.HiddenDocTypes, TierHot)
+	sql := fmt.Sprintf(`
+		WITH seeds AS (
+			SELECT sd.id, sd.ord FROM unnest(?::uuid[]) WITH ORDINALITY AS sd(id, ord)
+		),
+		links AS (
+			SELECT e.target_document_id AS linked_id, e.source_document_id AS seed_id, e.edge_type
+			FROM document_edges e
+			WHERE e.source_document_id IN (SELECT id FROM seeds) AND e.edge_type = ANY(?)
+			UNION ALL
+			SELECT e.source_document_id, e.target_document_id, e.edge_type
+			FROM document_edges e
+			WHERE e.target_document_id IN (SELECT id FROM seeds) AND e.edge_type = ANY(?)
+		),
+		picked AS (
+			SELECT DISTINCT ON (l.linked_id) l.linked_id, l.seed_id, l.edge_type, sd.ord
+			FROM links l
+			JOIN seeds sd ON sd.id = l.seed_id
+			JOIN documents d ON d.id = l.linked_id
+			WHERE %s
+			  AND NOT (d.id = ANY(?::uuid[]))
+			ORDER BY l.linked_id, sd.ord, l.edge_type
+		)
+		SELECT bs.id AS section_id, bs.document_id, bs.heading, bs.content,
+			   d.category, d.subcategory, d.slug, d.title AS doc_title, d.doc_type, d.tenant_id,
+			   bs.verified_at, bs.flagged_at, bs.flag_reason, bs.created_at AS section_created,
+			   sdoc.category || '/' || COALESCE(sdoc.subcategory || '/', '') || sdoc.slug AS seed_path,
+			   p.edge_type
+		FROM picked p
+		JOIN documents d ON d.id = p.linked_id
+		JOIN documents sdoc ON sdoc.id = p.seed_id
+		JOIN LATERAL (
+			SELECT s.id, s.document_id, s.heading, s.content, s.embedding, s.verified_at,
+				   s.flagged_at, s.flag_reason, s.created_at
+			FROM sections s
+			WHERE s.document_id = p.linked_id
+			ORDER BY s.embedding <=> ?::vector NULLS LAST, s.ordinal, s.id
+			LIMIT 1
+		) bs ON true
+		ORDER BY p.ord, p.edge_type, d.id
+		LIMIT ?`, scope)
+	vec := p.Embedding.String()
+	args := slices.Concat([]any{uuidStrings(p.SeedDocIDs), pq.StringArray(p.EdgeTypes), pq.StringArray(p.EdgeTypes)},
+		scopeArgs, []any{uuidStrings(p.ExcludeDocIDs), vec, p.Limit})
+	var rows []linkRow
+	if err := r.db.WithContext(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("linked sections: %w", err)
+	}
+	out := make([]SearchResult, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, SearchResult{
+			SectionID: row.SectionID, DocumentID: row.DocumentID, Heading: row.Heading,
+			Content: row.Content, Tier: LinkedTier, Category: row.Category,
+			Subcategory: row.Subcategory, Slug: row.Slug, DocTitle: row.DocTitle,
+			DocType: row.DocType, VerifiedAt: row.VerifiedAt, SectionCreated: row.SectionCreated,
+			FlaggedAt: row.FlaggedAt, FlagReason: row.FlagReason, TenantID: row.TenantID,
+			ViaLink: &ViaLink{DocumentPath: row.SeedPath, EdgeType: row.EdgeType},
+		})
+	}
+	return out, nil
 }
 
 // Snippet highlight sentinels: PUA runes ts_headline wraps around matched terms.

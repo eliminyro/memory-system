@@ -95,7 +95,7 @@ func TestDefaultSearchExclusion(t *testing.T) {
 	_, err = f.svc.StoreDocument(ctx, "learnings", nil, "note-"+token, "## H\n"+token+" learning", false, "", nil, nil)
 	require.NoError(t, err)
 
-	unfiltered, err := f.svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false)
+	unfiltered, err := f.svc.Search(ctx, token, nil, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	for _, r := range unfiltered {
 		require.NotEqual(t, models.DocTypeJournal, r.DocType, "journal must be absent from an unfiltered search")
@@ -103,7 +103,7 @@ func TestDefaultSearchExclusion(t *testing.T) {
 	require.NotEmpty(t, unfiltered, "the learning with the token is still returned")
 
 	cat := "journal"
-	filtered, err := f.svc.Search(ctx, token, &cat, nil, nil, 20, false, "", nil, false)
+	filtered, err := f.svc.Search(ctx, token, &cat, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	var sawJournal bool
 	for _, r := range filtered {

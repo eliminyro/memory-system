@@ -91,7 +91,7 @@ func TestTombstone_ResolvesAsEdgeButAbsentFromSearchAndReads(t *testing.T) {
 	_, err = f.svc.GetDocument(ctx, cat, nil, slug, false, "", nil)
 	require.ErrorIs(t, err, apperr.ErrNotFound, "tombstone is not readable")
 
-	results, err := f.svc.Search(ctx, "some body text", nil, nil, nil, 20, false, "", nil, false)
+	results, err := f.svc.Search(ctx, "some body text", nil, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	for _, r := range results {
 		require.NotEqual(t, target, r.DocumentID, "tombstone content absent from search")

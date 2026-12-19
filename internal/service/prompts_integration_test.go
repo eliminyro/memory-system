@@ -30,13 +30,13 @@ func TestPrompts_CurationAndSearch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ok", res.Status)
 
-	unfiltered, err := f.svc.Search(ctx, tok, nil, nil, nil, 20, false, "", nil, false)
+	unfiltered, err := f.svc.Search(ctx, tok, nil, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	for _, r := range unfiltered {
 		require.NotEqual(t, models.DocTypePrompt, r.DocType, "prompt absent from unfiltered search")
 	}
 	cat := "prompts"
-	filtered, err := f.svc.Search(ctx, tok, &cat, nil, nil, 20, false, "", nil, false)
+	filtered, err := f.svc.Search(ctx, tok, &cat, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	var seen bool
 	for _, r := range filtered {
@@ -92,7 +92,7 @@ func TestPrompts_SharedReads(t *testing.T) {
 	require.True(t, sawOrg, "common-pool prompt appears in list")
 
 	// category-filtered search surfaces B's prompt across the readable set.
-	res, err := f.svc.Search(aCtx, "team-marker", &cat, nil, nil, 20, false, "", nil, false)
+	res, err := f.svc.Search(aCtx, "team-marker", &cat, nil, nil, 20, false, "", nil, false, false)
 	require.NoError(t, err)
 	var sawTeamSearch bool
 	for _, r := range res {
