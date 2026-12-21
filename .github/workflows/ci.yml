@@ -1,3 +1,5 @@
+# Every job runs on every pull request and skips inside its `ci check go` step
+# on docs-only changes (.ciignore), so the required `Checks` job always reports.
 name: CI
 
 on:
@@ -11,101 +13,65 @@ concurrency:
 
 permissions:
   contents: read
+  packages: read
+  pull-requests: read
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
-  # Decides whether the change is docs-only (same paths as .ciignore). Any
-  # failure leaves skip unset, so the checks run.
-  changes:
+  fmt:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      skip: ${{ steps.skip.outputs.skip }}
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Docs-only change?
-        id: skip
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
-            --jq '.[] | .filename, (.previous_filename // empty)') || exit 0
-          if [ -n "$files" ] && ! echo "$files" | grep -qvE '\.md$|^docs/|^openspec/'; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go fmt
 
   lint:
-    needs: changes
-    if: ${{ needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        id: go
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "::error::these files need gofmt:"; echo "$unformatted"; exit 1
-          fi
-
-      # v9 runs on Node 24 (v8 targeted the now-deprecated Node 20). `version`
-      # pins a golangci-lint v2 build made with Go >= the repo's go.mod version.
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.15.0
-
-      # The binary is cached per Go version so the tool is compiled only on a miss.
-      - name: Cache govulncheck
-        id: vuln
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/govulncheck-bin
-          key: govulncheck-v1.7.0-${{ runner.os }}-go${{ steps.go.outputs.go-version }}
-
-      - name: Install govulncheck
-        if: steps.vuln.outputs.cache-hit != 'true'
-        run: GOBIN="$HOME/govulncheck-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
-
-      - name: govulncheck
-        run: $HOME/govulncheck-bin/govulncheck ./...
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go lint
 
   unit:
-    needs: changes
-    if: ${{ needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       # Unreachable on purpose: a Postgres test missing its integration tag fails here.
       - name: Unit tests
         env:
           TEST_DATABASE_URL: postgres://nobody@127.0.0.1:1/none?sslmode=disable
-        run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+        run: ci check go test -- -coverprofile=coverage.out -covermode=atomic
 
       - name: Coverage total
-        run: go tool cover -func=coverage.out | tail -1
+        run: '[ ! -f coverage.out ] || go tool cover -func=coverage.out | tail -1'
 
   # Packages run in parallel: each gets its own database cloned from a migrated
-  # template (internal/testdb), so they never share tables. Also hosts the boot smoke.
+  # template (internal/testdb). Also hosts the boot smoke.
   integration:
-    needs: changes
-    if: ${{ needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -113,38 +79,27 @@ jobs:
           POSTGRES_DB: memory
           POSTGRES_USER: memory
           POSTGRES_PASSWORD: memory
-        ports:
-          - 5432:5432
         options: >-
           --health-cmd "pg_isready -U memory -d memory"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
     env:
-      TEST_DATABASE_URL: postgres://memory:memory@localhost:5432/memory?sslmode=disable
+      TEST_DATABASE_URL: postgres://memory:memory@postgres:5432/memory?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Integration tests
-        run: go test -tags=integration ./...
-
-      # Built once; the boot smoke below runs this binary.
-      - name: Build
-        run: go build -o "$RUNNER_TEMP/memory-mcp" ./cmd/server
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go test --integration
 
       # Boot smoke: the server must start on the API-key path (fake embedder, no
-      # OAuth) and answer /mcp with a 401 JSON challenge. Uses a dedicated
-      # database at dimension 768 so it never clashes with the test corpus.
+      # OAuth) and answer /mcp with a 401 JSON challenge, on its own database.
       - name: Boot smoke
         run: |
+          ci skippable && exit 0
           set -euo pipefail
-          PGPASSWORD=memory psql -h localhost -U memory -d memory -c 'CREATE DATABASE smoke;'
-          DATABASE_URL='postgres://memory:memory@localhost:5432/smoke?sslmode=disable' \
+          go build -o "$RUNNER_TEMP/memory-mcp" ./cmd/server
+          PGPASSWORD=memory psql -h postgres -U memory -d memory -c 'CREATE DATABASE smoke;'
+          DATABASE_URL='postgres://memory:memory@postgres:5432/smoke?sslmode=disable' \
           EMBEDDING_PROVIDER=fake EMBEDDING_DIMENSIONS=768 SERVER_ADDR=:8080 \
             "$RUNNER_TEMP/memory-mcp" &
           SERVER_PID=$!
@@ -159,22 +114,23 @@ jobs:
           fi
           echo "boot smoke ok (/mcp -> 401)"
 
-  # The required status check. Passes when every job passed or the change is
-  # docs-only (all jobs skipped); fails on any failure or cancellation.
-  checks:
-    name: Checks
-    needs: [changes, lint, unit, integration]
-    if: ${{ always() }}
+  vuln:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go vuln
+
+  # The single check the ruleset requires. List every other job in needs.
+  Checks:
+    if: always()
+    needs: [fmt, lint, unit, integration, vuln]
     runs-on: ubuntu-latest
     steps:
-      - name: Verify
-        env:
-          SKIP: ${{ needs.changes.outputs.skip }}
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "docs-only=$SKIP results: $RESULTS"
-          for r in $RESULTS; do
-            [ "$r" = success ] && continue
-            [ "$r" = skipped ] && [ "$SKIP" = true ] && continue
-            echo "::error::a CI job did not succeed ($r)"; exit 1
-          done
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
